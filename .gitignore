@@ -1,0 +1,145 @@
+# --- Build directories (CMake presets and manual builds) ---
+build/
+build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+
+# --- vcpkg / FetchContent ---
+vcpkg_installed/
+_deps/
+vcpkg-bootstrap.log
+vcpkg-manifest-install.log
+
+# --- CMake local tools ---
+CMakeUserPresets.json
+cmkr.cmake.lock
+
+# --- Compiled binaries and objects ---
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.sys
+*.bin
+*.i64
+*.iobj
+*.ipdb
+*.pdb
+*.ilk
+*.exp
+*.map
+*.tlog
+*.obj.enc
+*.pgc
+*.pgd
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# --- Windows / Visual Studio ---
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.rsuser
+*.aps
+*.ncb
+*.opendb
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.cachefile
+*.psess
+*.vsp
+*.vspx
+*.sap
+*.e2e
+*.tss
+*.log
+ipch/
+.vs/
+*.vcxproj.user
+*.vcxproj.filters.bak
+_ReSharper*/
+*.[Rr]e[Ss]harper
+*.DotSettings.user
+*.sln.iml
+
+# --- Logs and dumps ---
+*.dmp
+*.mdmp
+*.crash
+*.stackdump
+log/
+logs/
+
+# --- Symbol server cache ---
+symbols/
+
+# --- Emulator runtime files ---
+# Local Windows filesystems and virtual filesystems (downloaded separately)
+fs_x86_64/
+fs_arm64/
+vfs/
+test/
+
+# Local notes
+TODO_DRIVERS.md
+
+# Generated local config
+src/config.hpp
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# --- Editors and IDEs ---
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.history/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+*.rej
+*~
+~$*
+
+# --- OS files ---
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.Spotlight-V100/
+.Trashes/
