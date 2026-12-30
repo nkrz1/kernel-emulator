@@ -64,6 +64,7 @@ void print_usage()
 	LOG_INFO("options:");
 	LOG_INFO("  --stop-on-return  stop as soon as every driver entry thread has returned");
 	LOG_INFO("  --timeout-ms N    stop after N milliseconds even if threads are still running");
+	LOG_INFO("  --selftest-rbtree run the RtlRbInsertNodeEx/RtlRbRemoveNode self-test and exit");
 }
 
 std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
@@ -151,6 +152,255 @@ bool setup_user_process(guest::win_emulator& win, vcpu& cpu, const std::string& 
 	return true;
 }
 
+bool run_rbtree_selftest(guest::win_emulator& win, guest::calling_conv& conv, vcpu& cpu)
+{
+	auto& kernel = win.kernel();
+	const auto nt = kernel.sys_proc->find_module("ntoskrnl.exe");
+
+	if (!nt)
+	{
+		LOG_ERR("selftest: ntoskrnl.exe is not mapped");
+		return false;
+	}
+
+	const auto insert_sym = nt->find_symbol("RtlRbInsertNodeEx");
+	const auto remove_sym = nt->find_symbol("RtlRbRemoveNode");
+
+	if (!insert_sym || !remove_sym)
+	{
+		LOG_ERR("selftest: RtlRbInsertNodeEx or RtlRbRemoveNode has no symbol");
+		return false;
+	}
+
+	const auto* const insert_fn = kernel.find_redirect(*insert_sym);
+	const auto* const remove_fn = kernel.find_redirect(*remove_sym);
+
+	if (!insert_fn || !remove_fn)
+	{
+		LOG_ERR("selftest: RtlRbInsertNodeEx or RtlRbRemoveNode has no redirect");
+		return false;
+	}
+
+	auto space = win.emu().default_addr_space();
+
+	constexpr std::size_t node_count = 64;
+	constexpr addr_t node_stride = 0x20;
+	constexpr addr_t left_off = 0x0;
+	constexpr addr_t right_off = 0x8;
+	constexpr addr_t parent_off = 0x10;
+	constexpr addr_t key_off = 0x18;
+
+	const addr_t tree = space->alloc(0x1000, prot_rw | prot_supervisor);
+	const addr_t nodes = space->alloc(0x2000, prot_rw | prot_supervisor);
+
+	const auto rd = [&space](const addr_t a)
+	{
+		return space->read_mem<std::uint64_t>(a);
+	};
+
+	const auto wr = [&space](const addr_t a, const std::uint64_t v)
+	{
+		space->write_mem<std::uint64_t>(a, v);
+	};
+
+	const auto node_at = [&](const std::size_t i)
+	{
+		return nodes + i * node_stride;
+	};
+
+	const auto is_red = [&rd](const addr_t n)
+	{
+		return (rd(n + parent_off) & 1) != 0;
+	};
+
+	const auto call_insert = [&](const addr_t parent, const bool right, const addr_t node)
+	{
+		conv.write_arg(cpu, 0, tree);
+		conv.write_arg(cpu, 1, parent);
+		conv.write_arg(cpu, 2, right ? 1 : 0);
+		conv.write_arg(cpu, 3, node);
+		(*insert_fn)(cpu);
+	};
+
+	const auto call_remove = [&](const addr_t node)
+	{
+		conv.write_arg(cpu, 0, tree);
+		conv.write_arg(cpu, 1, node);
+		(*remove_fn)(cpu);
+	};
+
+	const auto insert_key = [&](const addr_t node, const std::uint64_t key)
+	{
+		wr(node + key_off, key);
+
+		addr_t parent = 0;
+		addr_t cur = static_cast<addr_t>(rd(tree));
+		bool right = false;
+
+		while (cur)
+		{
+			parent = cur;
+
+			if (key < rd(cur + key_off))
+			{
+				cur = static_cast<addr_t>(rd(cur + left_off));
+				right = false;
+			}
+			else
+			{
+				cur = static_cast<addr_t>(rd(cur + right_off));
+				right = true;
+			}
+		}
+
+		call_insert(parent, right, node);
+	};
+
+	const auto validate = [&](const std::size_t expected, const char* const stage)
+	{
+		std::vector<std::uint64_t> keys;
+
+		std::function<int(addr_t, addr_t)> walk = [&](const addr_t n, const addr_t parent) -> int
+		{
+			if (!n)
+				return 1;
+
+			if (static_cast<addr_t>(rd(n + parent_off) & ~addr_t(3)) != parent)
+				return -1;
+
+			const auto left = static_cast<addr_t>(rd(n + left_off));
+			const auto right = static_cast<addr_t>(rd(n + right_off));
+
+			if (is_red(n) && ((left && is_red(left)) || (right && is_red(right))))
+				return -1;
+
+			const int lh = walk(left, n);
+
+			if (lh < 0)
+				return -1;
+
+			keys.push_back(rd(n + key_off));
+
+			const int rh = walk(right, n);
+
+			if (rh < 0 || lh != rh)
+				return -1;
+
+			return lh + (is_red(n) ? 0 : 1);
+		};
+
+		const auto root = static_cast<addr_t>(rd(tree));
+		const auto min = static_cast<addr_t>(rd(tree + 0x8));
+
+		if (!root)
+		{
+			if (expected != 0 || min != 0)
+			{
+				LOG_ERR("selftest[{}]: empty tree has root=0 min=0x{:X} expected=0",
+					stage, min);
+				return false;
+			}
+
+			return true;
+		}
+
+		if (static_cast<addr_t>(rd(root + parent_off) & ~addr_t(3)) != 0 || is_red(root))
+		{
+			LOG_ERR("selftest[{}]: root 0x{:X} has a parent or is red", stage, root);
+			return false;
+		}
+
+		if (walk(root, 0) < 0)
+		{
+			LOG_ERR("selftest[{}]: parent, color or black-height invariant is broken", stage);
+			return false;
+		}
+
+		if (keys.size() != expected)
+		{
+			LOG_ERR("selftest[{}]: tree has {} nodes, expected {}", stage, keys.size(), expected);
+			return false;
+		}
+
+		for (std::size_t i = 1; i < keys.size(); ++i)
+		{
+			if (keys[i] <= keys[i - 1])
+			{
+				LOG_ERR("selftest[{}]: keys are out of order at {} (0x{:X} after 0x{:X})",
+					stage, i, keys[i], keys[i - 1]);
+				return false;
+			}
+		}
+
+		addr_t leftmost = root;
+
+		while (rd(leftmost + left_off))
+			leftmost = static_cast<addr_t>(rd(leftmost + left_off));
+
+		if (min != leftmost)
+		{
+			LOG_ERR("selftest[{}]: Min is 0x{:X}, leftmost is 0x{:X}", stage, min, leftmost);
+			return false;
+		}
+
+		return true;
+	};
+
+	for (std::size_t i = 0; i < node_count; ++i)
+		insert_key(node_at(i), (i * 37) % node_count);
+
+	if (!validate(node_count, "after insert"))
+		return false;
+
+	bool removed[node_count] = {};
+
+	for (std::size_t i = 0; i < node_count / 2; ++i)
+	{
+		const auto key = (i * 23) % node_count;
+
+		if (removed[key])
+			continue;
+
+		removed[key] = true;
+
+		for (std::size_t n = 0; n < node_count; ++n)
+		{
+			if (rd(node_at(n) + key_off) == key)
+			{
+				call_remove(node_at(n));
+				break;
+			}
+		}
+	}
+
+	if (!validate(node_count / 2, "after half remove"))
+		return false;
+
+	for (std::size_t key = 0; key < node_count; ++key)
+	{
+		if (removed[key])
+			continue;
+
+		removed[key] = true;
+
+		for (std::size_t n = 0; n < node_count; ++n)
+		{
+			if (rd(node_at(n) + key_off) == key)
+			{
+				call_remove(node_at(n));
+				break;
+			}
+		}
+	}
+
+	if (!validate(0, "after remove all"))
+		return false;
+
+	LOG_INFO("selftest: {} inserts, {} removes, all tree checks passed",
+		node_count, node_count);
+	return true;
+}
+
 }
 
 int main(const int argc, const char* const* const argv)
@@ -159,6 +409,7 @@ int main(const int argc, const char* const* const argv)
 
 	std::vector<std::string> names;
 	bool stop_on_return = false;
+	bool selftest_rbtree = false;
 	std::optional<std::chrono::milliseconds> timeout;
 
 	for (int i = 1; i < argc; ++i)
@@ -167,6 +418,8 @@ int main(const int argc, const char* const* const argv)
 
 		if (arg == "--stop-on-return")
 			stop_on_return = true;
+		else if (arg == "--selftest-rbtree")
+			selftest_rbtree = true;
 		else if (arg == "--timeout-ms" && i + 1 < argc)
 			timeout = std::chrono::milliseconds(std::stoull(argv[++i]));
 		else if (arg == "--help" || arg == "-h")
@@ -178,7 +431,7 @@ int main(const int argc, const char* const* const argv)
 			names.emplace_back(arg);
 	}
 
-	if (names.empty())
+	if (names.empty() && !selftest_rbtree)
 	{
 		print_usage();
 		return 1;
@@ -213,6 +466,13 @@ int main(const int argc, const char* const* const argv)
 	const auto cpu = win.cpus().front();
 
 	set_log_cpu(cpu.get());
+
+	if (selftest_rbtree)
+	{
+		const bool ok = run_rbtree_selftest(win, *conv, *cpu);
+		LOG_INFO("selftest rbtree: {}", ok ? "PASS" : "FAIL");
+		return ok ? 0 : 1;
+	}
 
 	for (auto& image : images)
 	{

@@ -494,6 +494,117 @@ void modules::register_ntoskrnl_mem_ops(win_kernel_state& state, proc_module& mo
 				"they were allocated at", base_address, memory_descriptor_list.address());
 		});
 
+	state.redirect(mod, "MmProbeAndLockPages",
+		[](vcpu& cpu, emu_object<mdl_t> memory_descriptor_list,
+			const std::uint8_t access_mode, const std::uint32_t operation)
+		{
+			if (!memory_descriptor_list)
+				return;
+
+			static constexpr const char* operation_names[] = {
+				"IoReadAccess", "IoWriteAccess", "IoModifyAccess"
+			};
+			const auto op_name = operation < 3 ? operation_names[operation] : "?";
+
+			auto& space = *cpu.curr_addr_space();
+			auto m = memory_descriptor_list.read();
+
+			if (m.mdl_flags & mdl_pages_locked)
+			{
+				THREAD_LOG_WARN("MmProbeAndLockPages(0x{:X}, mode={}, {}): the pages are "
+					"already locked (flags=0x{:X})",
+					memory_descriptor_list.address(), access_mode, op_name, m.mdl_flags);
+				return;
+			}
+
+			const auto base = mdl_page_base(m.start_va + m.byte_offset);
+			const auto pages = mdl_page_count(m.start_va + m.byte_offset, m.byte_count);
+			std::size_t mapped = 0;
+
+			for (; mapped < pages; ++mapped)
+			{
+				const auto va = base + mapped * mdl_page_size;
+				const auto pa = space.mmu_->virt_to_phys(space, va);
+
+				if (!pa)
+					break;
+
+				space.write_mem<addr_t>(memory_descriptor_list.address()
+					+ sizeof(mdl_t) + mapped * sizeof(addr_t), *pa / mdl_page_size);
+			}
+
+			if (mapped != pages)
+			{
+				THREAD_LOG_ERR("MmProbeAndLockPages(0x{:X}, mode={}, {}): page {} at 0x{:X} is "
+					"not mapped",
+					memory_descriptor_list.address(), access_mode, op_name,
+					mapped, base + mapped * mdl_page_size);
+				return;
+			}
+
+			m.mdl_flags = static_cast<std::int16_t>(m.mdl_flags | mdl_pages_locked);
+			memory_descriptor_list.write(m);
+
+			THREAD_LOG_INFO("MmProbeAndLockPages(0x{:X}, mode={}, {}): {} page(s) at 0x{:X} locked",
+				memory_descriptor_list.address(), access_mode, op_name, pages, base);
+		});
+
+	state.redirect(mod, "MmUnlockPages",
+		[](vcpu&, emu_object<mdl_t> memory_descriptor_list)
+		{
+			if (!memory_descriptor_list)
+				return;
+
+			auto m = memory_descriptor_list.read();
+			m.mdl_flags = static_cast<std::int16_t>(m.mdl_flags & ~mdl_pages_locked);
+			memory_descriptor_list.write(m);
+
+			THREAD_LOG_INFO("MmUnlockPages(0x{:X}): {} bytes at 0x{:X} unlocked",
+				memory_descriptor_list.address(), m.byte_count, m.start_va);
+		});
+
+	state.redirect(mod, "MmChangeImageProtection",
+		[](vcpu& cpu, emu_object<mdl_t> memory_descriptor_list, const addr_t address,
+			const std::size_t length, const std::uint32_t mode) -> NTSTATUS
+		{
+			constexpr std::uint32_t make_writable = 2;
+
+			if (!memory_descriptor_list || (mode != 1 && mode != make_writable))
+			{
+				THREAD_LOG_WARN("MmChangeImageProtection(0x{:X}, 0x{:X}, {} bytes, mode={}): "
+					"invalid argument",
+					memory_descriptor_list.address(), address, length, mode);
+				return STATUS_INVALID_PARAMETER;
+			}
+
+			const auto m = memory_descriptor_list.read();
+
+			if ((m.mdl_flags & 7) != mdl_pages_locked || m.byte_offset != 0
+				|| (m.byte_count & (mdl_page_size - 1)) != 0 || !m.byte_count)
+			{
+				THREAD_LOG_WARN("MmChangeImageProtection(0x{:X}, 0x{:X}, {} bytes, mode={}): "
+					"the MDL is not locked on whole pages (flags=0x{:X}, offset={}, bytes={})",
+					memory_descriptor_list.address(), address, length, mode,
+					m.mdl_flags, m.byte_offset, m.byte_count);
+				return STATUS_INVALID_PARAMETER;
+			}
+
+			auto& space = *cpu.curr_addr_space();
+			const auto base = mdl_page_base(m.start_va);
+			const auto size = static_cast<std::size_t>(m.byte_count);
+			const auto writable = mode == make_writable;
+			const auto prot = (writable ? prot_rwx : prot_rx) | prot_supervisor;
+
+			space.prot_mem(base, size, prot);
+
+			THREAD_LOG_INFO("MmChangeImageProtection(0x{:X}, 0x{:X}, {} bytes, mode={}): 0x{:X}..0x{:X} "
+				"is now {}",
+				memory_descriptor_list.address(), address, length, mode,
+				base, base + size, writable ? "writable" : "read-only");
+
+			return STATUS_SUCCESS;
+		});
+
 	
 	
 	auto probe = [](vcpu& cpu, const addr_t address, const std::uint64_t length,

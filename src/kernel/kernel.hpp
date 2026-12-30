@@ -149,6 +149,13 @@ struct kernel_state
 		return it != processes.end() ? it->second : nullptr;
 	}
 
+	[[nodiscard]] std::vector<std::pair<process::id_type, std::shared_ptr<process>>>
+	process_list()
+	{
+		std::shared_lock lock(proc_mtx_);
+		return { processes.begin(), processes.end() };
+	}
+
 	
 	std::shared_ptr<thread> find_thread(const process::thread_id_type id)
 	{

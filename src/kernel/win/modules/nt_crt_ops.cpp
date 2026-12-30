@@ -49,6 +49,28 @@ void modules::register_ntoskrnl_crt_ops(win_kernel_state& state, proc_module& mo
 			return result;
 		});
 
+	state.redirect(mod, "wcsrchr",
+		[](vcpu& cpu, const addr_t str, const std::int32_t c) -> addr_t
+		{
+			if (!str)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto wanted = static_cast<char16_t>(c);
+			addr_t last = 0;
+
+			for (addr_t at = str; ; at += static_cast<addr_t>(sizeof(char16_t)))
+			{
+				const auto ch = space.read_mem<char16_t>(at);
+
+				if (ch == wanted)
+					last = at;
+
+				if (!ch)
+					return last;
+			}
+		});
+
 	state.redirect(mod, "strcmp",
 		[](vcpu&, std::string str1, std::string str2) -> std::int32_t
 		{

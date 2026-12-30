@@ -1,6 +1,7 @@
 #include "nt_task_ops.hpp"
 #include "../win_kernel.hpp"
 #include "../dispatcher.hpp"
+#include "../eprocess.hpp"
 #include "../objects.hpp"
 #include "../status.hpp"
 #include "../string.hpp"
@@ -36,6 +37,7 @@ enum process_information_class : std::uint32_t
 	process_debug_flags         = 31,
 	process_cookie              = 36,
 	process_tls_information     = 35,
+	process_command_line        = 60,
 };
 
 
@@ -471,7 +473,97 @@ void modules::register_ntoskrnl_task_ops(win_kernel_state& state, proc_module& m
 		}
 	};
 
-	auto query_process = [st](vcpu& cpu, const std::uint64_t process_handle,
+	auto resolve_process = [st](vcpu& cpu,
+		const std::uint64_t process_handle) -> std::shared_ptr<windows_process>
+	{
+		if (process_handle == 0 || process_handle == current_process_handle)
+		{
+			const auto t = cpu.thread();
+			const auto proc = t
+				? std::dynamic_pointer_cast<windows_process>(t->proc())
+				: nullptr;
+
+			return proc ? proc : st->sys_proc;
+		}
+
+		const auto entry = st->sys_proc->handle_table().lookup_handle(process_handle);
+
+		if (!entry)
+			return {};
+
+		for (const auto& [id, p] : st->process_list())
+		{
+			const auto proc = std::dynamic_pointer_cast<windows_process>(p);
+
+			if (proc && proc->eprocess()
+				&& proc->eprocess().address() == entry->body_addr)
+				return proc;
+		}
+
+		return {};
+	};
+
+	auto get_next_process = [st, resolve_process](vcpu& cpu, const std::uint64_t process_handle,
+		const std::uint32_t desired_access,
+		[[maybe_unused]] const std::uint32_t handle_attributes,
+		[[maybe_unused]] const std::uint32_t flags,
+		emu_object<std::uint64_t> new_handle) -> NTSTATUS
+	{
+		std::uint64_t current_id = 0;
+
+		if (process_handle != 0)
+		{
+			const auto current = resolve_process(cpu, process_handle);
+
+			if (!current)
+			{
+				THREAD_LOG_WARN("NtGetNextProcess(handle=0x{:X}): not a process handle",
+					process_handle);
+				return STATUS_INVALID_HANDLE;
+			}
+
+			current_id = current->id();
+		}
+
+		const auto list = st->process_list();
+
+		for (const auto& [id, p] : list)
+		{
+			if (process_handle != 0 && id <= current_id)
+				continue;
+
+			const auto proc = std::dynamic_pointer_cast<windows_process>(p);
+
+			if (!proc || !proc->eprocess())
+				continue;
+
+			const auto eprocess = proc->eprocess().address();
+
+			if (!st->objs.has_object(eprocess))
+				st->objs.register_object(eprocess, {});
+
+			const auto handle = st->sys_proc->handle_table().create_handle(
+				eprocess, desired_access);
+
+			if (new_handle)
+				new_handle.write(handle);
+
+			THREAD_LOG_INFO("NtGetNextProcess(handle=0x{:X}) -> pid={}, handle=0x{:X}",
+				process_handle, id, handle);
+
+			return STATUS_SUCCESS;
+		}
+
+		if (new_handle)
+			new_handle.write(0);
+
+		THREAD_LOG_INFO("NtGetNextProcess(handle=0x{:X}): no more processes",
+			process_handle);
+
+		return STATUS_NO_MORE_ENTRIES;
+	};
+
+	auto query_process = [st, resolve_process](vcpu& cpu, const std::uint64_t process_handle,
 		const std::uint32_t process_information_class, const addr_t process_information,
 		const std::uint32_t length, emu_object<std::uint32_t> return_length) -> NTSTATUS
 	{
@@ -555,6 +647,73 @@ void modules::register_ntoskrnl_task_ops(win_kernel_state& state, proc_module& m
 			emu_object<std::uint32_t>(space, process_information).write(cookie);
 
 			THREAD_LOG_INFO("NtQueryInformationProcess(ProcessCookie) -> 0x{:X}", cookie);
+
+			return STATUS_SUCCESS;
+		}
+
+		case process_command_line:
+		{
+			if (return_length)
+				return_length.write(sizeof(_UNICODE_STRING));
+
+			if (length < sizeof(_UNICODE_STRING))
+				return STATUS_INFO_LENGTH_MISMATCH;
+
+			_UNICODE_STRING us{};
+			emu_object<_UNICODE_STRING>(space, process_information).write(us);
+
+			THREAD_LOG_INFO("NtQueryInformationProcess(ProcessCommandLineInformation) -> "
+				"empty");
+
+			return STATUS_SUCCESS;
+		}
+
+		case process_image_file_name:
+		{
+			const auto proc = resolve_process(cpu, process_handle);
+
+			if (!proc)
+				return STATUS_INVALID_HANDLE;
+
+			std::string image = "System";
+
+			if (proc->eprocess())
+			{
+				const auto ep = proc->eprocess().read();
+				const auto* const chars = reinterpret_cast<const char*>(ep.ImageFileName);
+				auto len = std::size_t{0};
+
+				while (len < sizeof(ep.ImageFileName) && chars[len])
+					++len;
+
+				if (len)
+					image.assign(chars, len);
+			}
+
+			const auto wide = widen_string("\\Device\\HarddiskVolume1\\Windows\\System32\\" + image);
+			const auto bytes = wide.size() * sizeof(char16_t);
+			const auto needed = sizeof(_UNICODE_STRING) + bytes + sizeof(char16_t);
+
+			if (return_length)
+				return_length.write(static_cast<std::uint32_t>(needed));
+
+			if (length < needed)
+				return STATUS_INFO_LENGTH_MISMATCH;
+
+			const auto text = process_information + sizeof(_UNICODE_STRING);
+
+			_UNICODE_STRING us{};
+			us.Length = static_cast<std::uint16_t>(bytes);
+			us.MaximumLength = static_cast<std::uint16_t>(bytes + sizeof(char16_t));
+			us.Buffer = guest_ptr<char16_t>(text);
+			emu_object<_UNICODE_STRING>(space, process_information).write(us);
+
+			std::u16string with_null = wide;
+			with_null.push_back(u'\0');
+			space.write_mem(text, with_null.data(),
+				with_null.size() * sizeof(char16_t));
+
+			THREAD_LOG_INFO("NtQueryInformationProcess(ProcessImageFileName) -> {}", image);
 
 			return STATUS_SUCCESS;
 		}
@@ -874,6 +1033,7 @@ void modules::register_ntoskrnl_task_ops(win_kernel_state& state, proc_module& m
 	state.redirect_ntzw(mod, "DelayExecution", delay_execution);
 	state.redirect_ntzw(mod, "QueryInformationThread", query_thread);
 	state.redirect_ntzw(mod, "QueryInformationProcess", query_process);
+	state.redirect_ntzw(mod, "GetNextProcess", get_next_process);
 	state.redirect_ntzw(mod, "SetInformationThread", set_thread);
 	state.redirect_ntzw(mod, "SetInformationProcess", set_process);
 	state.redirect_ntzw(mod, "SuspendThread", suspend_thread);

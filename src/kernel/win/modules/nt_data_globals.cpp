@@ -392,4 +392,21 @@ void modules::init_ntoskrnl_globals(win_kernel_state& state, proc_module& mod)
 	state.late_globals.ki_processor_block = mod.find_symbol("KiProcessorBlock").value_or(0);
 	state.late_globals.ke_number_processors = mod.find_symbol("KeNumberProcessors").value_or(0);
 	state.late_globals.ke_active_processors = mod.find_symbol("KeActiveProcessors").value_or(0);
+
+	
+	
+	
+	if (const auto table = mod.find_symbol("HalDispatchTable"))
+	{
+		if (const auto get_table = mod.find_symbol("HalpAcpiGetTable"))
+		{
+			space.write_mem<addr_t>(*table + 0xa8, *get_table);
+			LOG_INFO("HalDispatchTable+0xA8 -> 0x{:X} (HalpAcpiGetTable)", *get_table);
+		}
+		else
+		{
+			LOG_WARN("{} has no HalpAcpiGetTable symbol, so HalDispatchTable+0xA8 stays empty",
+				mod.name);
+		}
+	}
 }

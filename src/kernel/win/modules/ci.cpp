@@ -75,6 +75,16 @@ void modules::register_ci(win_kernel_state& state, proc_module& mod)
 		});
 
 	
+	state.redirect(mod, "CiGetPEInformation",
+		[](vcpu&, const addr_t image_base, const std::uint32_t arg2,
+			const std::uint32_t arg3) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("CiGetPEInformation(0x{:X}, 0x{:X}, 0x{:X}): no signature "
+				"policy here, returning success", image_base, arg2, arg3);
+
+			return STATUS_SUCCESS;
+		});
+
 	state.redirect(mod, "CiFreePolicyInfo", [](vcpu&, emu_object<policy_info_t> policy_info)
 	{
 		if (!policy_info)

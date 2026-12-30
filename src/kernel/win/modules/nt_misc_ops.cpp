@@ -798,6 +798,25 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return 0;
 		});
 
+	state.redirect(mod, "HalpAcpiGetTable",
+		[](vcpu&, const std::uint32_t signature, const addr_t oem_id,
+			const addr_t oem_table_id) -> addr_t
+		{
+			const char name[5] = {
+				static_cast<char>(signature & 0xFF),
+				static_cast<char>((signature >> 8) & 0xFF),
+				static_cast<char>((signature >> 16) & 0xFF),
+				static_cast<char>((signature >> 24) & 0xFF),
+				'\0'
+			};
+
+			THREAD_LOG_WARN("HalpAcpiGetTable(signature='{}', oem_id=0x{:X}, oem_table_id=0x{:X}): "
+				"there is no ACPI here",
+				name, oem_id, oem_table_id);
+
+			return 0;
+		});
+
 	
 	state.redirect(mod, "HalGetBusDataByOffset",
 		[](vcpu&, const std::uint32_t bus_data_type, const std::uint32_t bus_number,
@@ -1992,6 +2011,16 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		return false;
 	});
 
+	state.redirect(mod, "MmIsVerifierEnabled",
+		[](vcpu&, emu_object<std::uint32_t> verifier_enabled) -> NTSTATUS
+		{
+			if (verifier_enabled)
+				verifier_enabled.write(0);
+
+			THREAD_LOG_INFO("MmIsVerifierEnabled() -> false");
+			return STATUS_SUCCESS;
+		});
+
 	state.redirect(mod, "RtlStringFromGUID",
 		[st](vcpu& cpu, const addr_t guid, emu_object<_UNICODE_STRING> guid_string) -> NTSTATUS
 		{
@@ -2134,7 +2163,7 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		});
 
 	state.redirect(mod, "ExRegisterExtension",
-		[st](vcpu& cpu, const addr_t extension_out, const std::uint32_t version,
+		[st, &mod, &state](vcpu& cpu, const addr_t extension_out, const std::uint32_t version,
 			const addr_t registration) -> NTSTATUS
 		{
 			if (!extension_out || !registration)
@@ -2177,6 +2206,101 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 
 			space.write_mem(extension, extension_data, sizeof(extension_data));
 			space.write_mem<std::uint64_t>(extension_out, extension);
+
+			if (registration_data.id == 6 && registration_data.host_interface)
+			{
+				state.redirect(mod, "IoGetIoRateControl",
+					[](vcpu&, const addr_t process) -> addr_t
+					{
+						THREAD_LOG_INFO("IoGetIoRateControl(process=0x{:X}) -> none", process);
+						return 0;
+					});
+
+				state.redirect(mod, "IoReleaseIoRateControl",
+					[](vcpu&, const addr_t control) -> void
+					{
+						THREAD_LOG_INFO("IoReleaseIoRateControl(control=0x{:X})", control);
+					});
+
+				state.redirect(mod, "IoIsProcessAntiMalware",
+					[](vcpu&, const addr_t process) -> std::uint8_t
+					{
+						THREAD_LOG_INFO("IoIsProcessAntiMalware(process=0x{:X}) -> false", process);
+						return 0;
+					});
+
+				state.redirect(mod, "IoIsIoPriorityBoostActive",
+					[](vcpu&, const addr_t thread) -> std::uint8_t
+					{
+						THREAD_LOG_INFO("IoIsIoPriorityBoostActive(thread=0x{:X}) -> false", thread);
+						return 0;
+					});
+
+				state.redirect(mod, "IoUpdateThreadIoRateThrottle",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "IoUpdateIrpIoAttributionHandle",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "IoNotifyQuotaState",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "IoIsKernelPagingRead",
+					[](vcpu&, const addr_t irp) -> std::uint8_t
+					{
+						THREAD_LOG_INFO("IoIsKernelPagingRead(irp=0x{:X}) -> false", irp);
+						return 0;
+					});
+
+				state.redirect(mod, "PspTimerDelayProcess",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "PspSetProcessPpmPolicy",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "PspTrySetProcessPebThrottlingFlags",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				state.redirect(mod, "PspSetThreadPpmPolicy",
+					[](vcpu&) -> std::uint32_t { return 0; });
+
+				static constexpr const char* interface_names[12] = {
+					"IoGetIoRateControl",
+					"IoReleaseIoRateControl",
+					"IoIsProcessAntiMalware",
+					"IoIsIoPriorityBoostActive",
+					"IoUpdateThreadIoRateThrottle",
+					"IoUpdateIrpIoAttributionHandle",
+					"IoNotifyQuotaState",
+					"IoIsKernelPagingRead",
+					"PspTimerDelayProcess",
+					"PspSetProcessPpmPolicy",
+					"PspTrySetProcessPebThrottlingFlags",
+					"PspSetThreadPpmPolicy",
+				};
+
+				const auto interface = st->pool.allocate(0x60, pool_tag("IoRt"), true);
+
+				if (!interface)
+					return STATUS_INSUFFICIENT_RESOURCES;
+
+				std::uint64_t interface_data[12] = {};
+
+				for (std::size_t i = 0; i < 12; ++i)
+				{
+					if (const auto fn = mod.find_symbol(interface_names[i]))
+						interface_data[i] = *fn;
+					else
+						LOG_WARN("{} has no {} symbol, so IopIoRateHostTable slot {} stays empty",
+							mod.name, interface_names[i], i);
+				}
+
+				space.write_mem(interface, interface_data, sizeof(interface_data));
+				space.write_mem<std::uint64_t>(registration_data.host_interface, interface);
+
+				THREAD_LOG_INFO("ExRegisterExtension: IopIoRateHostTable at 0x{:X}, written to 0x{:X}",
+					interface, registration_data.host_interface);
+			}
 
 			THREAD_LOG_INFO("ExRegisterExtension(version=0x{:X}, id={}, host_version={}, functions={}, "
 				"table=0x{:X}, interface=0x{:X}, driver=0x{:X}) -> extension=0x{:X}",
@@ -3477,10 +3601,396 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return 0;
 		});
 
-	
-	
-	
-	
+	state.redirect(mod, "RtlRbInsertNodeEx",
+		[](vcpu& cpu, const addr_t tree, const addr_t parent, const std::uint8_t right,
+			const addr_t node) -> void
+		{
+			if (!tree || !node || right > 1)
+				return;
+
+			auto& space = *cpu.curr_addr_space();
+
+			constexpr addr_t parent_mask = 3;
+			constexpr addr_t left_off = 0x0;
+			constexpr addr_t right_off = 0x8;
+			constexpr addr_t parent_off = 0x10;
+
+			const auto child_off = [](const bool is_right)
+			{
+				return is_right ? right_off : left_off;
+			};
+
+			const auto rd = [&space](const addr_t a)
+			{
+				return space.read_mem<std::uint64_t>(a);
+			};
+
+			const auto wr = [&space](const addr_t a, const std::uint64_t v)
+			{
+				space.write_mem<std::uint64_t>(a, v);
+			};
+
+			const auto parent_of = [&rd](const addr_t n)
+			{
+				return static_cast<addr_t>(rd(n + parent_off) & ~parent_mask);
+			};
+
+			const auto is_red = [&rd](const addr_t n)
+			{
+				return (rd(n + parent_off) & 1) != 0;
+			};
+
+			const auto set_parent = [&rd, &wr](const addr_t n, const addr_t p)
+			{
+				wr(n + parent_off, (rd(n + parent_off) & parent_mask) | p);
+			};
+
+			const auto set_red = [&rd, &wr](const addr_t n, const bool red)
+			{
+				wr(n + parent_off, (rd(n + parent_off) & ~1ULL) | (red ? 1ULL : 0ULL));
+			};
+
+			auto rotate = [&](const addr_t n, const bool to_right)
+			{
+				const auto child = static_cast<addr_t>(rd(n + child_off(!to_right)));
+
+				if (!child)
+					return;
+
+				const auto p = parent_of(n);
+
+				if (!p)
+					wr(tree, child);
+				else if (static_cast<addr_t>(rd(p + left_off)) == n)
+					wr(p + left_off, child);
+				else
+					wr(p + right_off, child);
+
+				const auto moved = static_cast<addr_t>(rd(child + child_off(to_right)));
+
+				wr(n + child_off(!to_right), moved);
+
+				if (moved)
+					set_parent(moved, n);
+
+				wr(child + child_off(to_right), n);
+				set_parent(child, p);
+				set_parent(n, child);
+			};
+
+			wr(node + left_off, 0);
+			wr(node + right_off, 0);
+			wr(node + parent_off, parent);
+
+			if (!parent)
+			{
+				wr(tree, node);
+				wr(tree + 0x8, node);
+
+				THREAD_LOG_INFO("RtlRbInsertNodeEx(tree=0x{:X}, parent=0x0, right={}, "
+					"node=0x{:X}): new root", tree, right, node);
+
+				return;
+			}
+
+			const auto dir = right != 0;
+
+			if (rd(parent + child_off(dir)))
+			{
+				THREAD_LOG_WARN("RtlRbInsertNodeEx: parent 0x{:X} already has a {} child",
+					parent, dir ? "right" : "left");
+				return;
+			}
+
+			set_red(node, true);
+			wr(parent + child_off(dir), node);
+
+			if (static_cast<addr_t>(rd(tree + 0x8)) == parent
+				&& static_cast<addr_t>(rd(parent + left_off)) == node)
+				wr(tree + 0x8, node);
+
+			addr_t p = parent;
+			addr_t n = node;
+			addr_t gp = parent_of(p);
+
+			while (is_red(p))
+			{
+				if (!gp)
+					break;
+
+				const bool p_right = static_cast<addr_t>(rd(gp + right_off)) == p;
+				const auto uncle = static_cast<addr_t>(rd(gp + child_off(!p_right)));
+
+				if (uncle && is_red(uncle))
+				{
+					n = gp;
+					set_red(n, !is_red(n));
+
+					const auto nl = static_cast<addr_t>(rd(n + left_off));
+					const auto nr = static_cast<addr_t>(rd(n + right_off));
+
+					if (nl)
+						set_red(nl, !is_red(nl));
+
+					if (nr)
+						set_red(nr, !is_red(nr));
+
+					p = parent_of(n);
+
+					if (!p)
+						break;
+
+					gp = parent_of(p);
+					continue;
+				}
+
+				if (n == static_cast<addr_t>(rd(p + child_off(!p_right))))
+				{
+					n = p;
+					rotate(n, p_right);
+					p = parent_of(n);
+					gp = parent_of(p);
+				}
+
+				set_red(p, false);
+				set_red(gp, true);
+				rotate(gp, !p_right);
+			}
+
+			const auto root = static_cast<addr_t>(rd(tree));
+
+			if (root)
+				set_red(root, false);
+
+			THREAD_LOG_INFO("RtlRbInsertNodeEx(tree=0x{:X}, parent=0x{:X}, right={}, "
+				"node=0x{:X})", tree, parent, right, node);
+		});
+
+	state.redirect(mod, "RtlRbRemoveNode",
+		[](vcpu& cpu, const addr_t tree, const addr_t node) -> void
+		{
+			if (!tree || !node)
+				return;
+
+			auto& space = *cpu.curr_addr_space();
+
+			constexpr addr_t parent_mask = 3;
+			constexpr addr_t left_off = 0x0;
+			constexpr addr_t right_off = 0x8;
+			constexpr addr_t parent_off = 0x10;
+
+			const auto child_off = [](const bool is_right)
+			{
+				return is_right ? right_off : left_off;
+			};
+
+			const auto rd = [&space](const addr_t a)
+			{
+				return space.read_mem<std::uint64_t>(a);
+			};
+
+			const auto wr = [&space](const addr_t a, const std::uint64_t v)
+			{
+				space.write_mem<std::uint64_t>(a, v);
+			};
+
+			const auto parent_of = [&rd](const addr_t n)
+			{
+				return static_cast<addr_t>(rd(n + parent_off) & ~parent_mask);
+			};
+
+			const auto is_red = [&rd](const addr_t n)
+			{
+				return (rd(n + parent_off) & 1) != 0;
+			};
+
+			const auto set_parent = [&rd, &wr](const addr_t n, const addr_t p)
+			{
+				wr(n + parent_off, (rd(n + parent_off) & parent_mask) | p);
+			};
+
+			const auto set_red = [&rd, &wr](const addr_t n, const bool red)
+			{
+				wr(n + parent_off, (rd(n + parent_off) & ~1ULL) | (red ? 1ULL : 0ULL));
+			};
+
+			auto rotate = [&](const addr_t n, const bool to_right)
+			{
+				const auto child = static_cast<addr_t>(rd(n + child_off(!to_right)));
+
+				if (!child)
+					return;
+
+				const auto p = parent_of(n);
+
+				if (!p)
+					wr(tree, child);
+				else if (static_cast<addr_t>(rd(p + left_off)) == n)
+					wr(p + left_off, child);
+				else
+					wr(p + right_off, child);
+
+				const auto moved = static_cast<addr_t>(rd(child + child_off(to_right)));
+
+				wr(n + child_off(!to_right), moved);
+
+				if (moved)
+					set_parent(moved, n);
+
+				wr(child + child_off(to_right), n);
+				set_parent(child, p);
+				set_parent(n, child);
+			};
+
+			addr_t iter = 0;
+
+			if (rd(node + right_off)
+				&& (rd(node + left_off) || static_cast<addr_t>(rd(tree + 0x8)) == node))
+			{
+				for (iter = static_cast<addr_t>(rd(node + right_off));
+					rd(iter + left_off); iter = rd(iter + left_off))
+				{
+				}
+
+				if (static_cast<addr_t>(rd(tree + 0x8)) == node)
+					wr(tree + 0x8, iter);
+			}
+			else if (static_cast<addr_t>(rd(tree + 0x8)) == node)
+			{
+				wr(tree + 0x8, parent_of(node));
+			}
+
+			if (!iter || !rd(node + left_off))
+				iter = node;
+
+			addr_t child = rd(iter + left_off)
+				? static_cast<addr_t>(rd(iter + left_off))
+				: static_cast<addr_t>(rd(iter + right_off));
+			addr_t parent = parent_of(iter);
+
+			if (!parent)
+				wr(tree, child);
+			else if (iter == static_cast<addr_t>(rd(parent + left_off)))
+				wr(parent + left_off, child);
+			else
+				wr(parent + right_off, child);
+
+			if (child)
+				set_parent(child, parent);
+
+			const bool need_fixup = !is_red(iter);
+
+			if (node != iter)
+			{
+				const auto copy_left = rd(node + left_off);
+				const auto copy_right = rd(node + right_off);
+				const auto copy_parent = rd(node + parent_off);
+
+				wr(iter + left_off, copy_left);
+				wr(iter + right_off, copy_right);
+				wr(iter + parent_off, copy_parent);
+
+				const auto w = parent_of(iter);
+
+				if (!w)
+					wr(tree, iter);
+				else if (node == static_cast<addr_t>(rd(w + left_off)))
+					wr(w + left_off, iter);
+				else
+					wr(w + right_off, iter);
+
+				if (rd(iter + right_off))
+					set_parent(static_cast<addr_t>(rd(iter + right_off)), iter);
+
+				if (rd(iter + left_off))
+					set_parent(static_cast<addr_t>(rd(iter + left_off)), iter);
+
+				if (parent == node)
+					parent = iter;
+			}
+
+			if (!need_fixup)
+			{
+				const auto root = static_cast<addr_t>(rd(tree));
+
+				if (root)
+					set_red(root, false);
+
+				THREAD_LOG_INFO("RtlRbRemoveNode(tree=0x{:X}, node=0x{:X})", tree, node);
+				return;
+			}
+
+			while (parent && !(child && is_red(child)))
+			{
+				const bool is_right = child == static_cast<addr_t>(rd(parent + right_off));
+				addr_t w = rd(parent + child_off(!is_right));
+
+				if (!w)
+					break;
+
+				if (is_red(w))
+				{
+					set_red(w, false);
+					set_red(parent, true);
+					rotate(parent, is_right);
+					w = rd(parent + child_off(!is_right));
+
+					if (!w)
+						break;
+				}
+
+				const auto wl = rd(w + left_off);
+				const auto wr_ = rd(w + right_off);
+
+				if ((wl && is_red(static_cast<addr_t>(wl)))
+					|| (wr_ && is_red(static_cast<addr_t>(wr_))))
+				{
+					const auto near = rd(w + child_off(!is_right));
+
+					if (!(near && is_red(static_cast<addr_t>(near))))
+					{
+						const auto far = rd(w + child_off(is_right));
+
+						if (far)
+							set_red(static_cast<addr_t>(far), false);
+
+						set_red(w, true);
+						rotate(w, !is_right);
+						w = rd(parent + child_off(!is_right));
+
+						if (!w)
+							break;
+					}
+
+					set_red(w, is_red(parent));
+					set_red(parent, false);
+
+					const auto far = rd(w + child_off(!is_right));
+
+					if (far)
+						set_red(static_cast<addr_t>(far), false);
+
+					rotate(parent, is_right);
+					child = 0;
+					break;
+				}
+
+				set_red(w, true);
+				child = parent;
+				parent = parent_of(child);
+			}
+
+			if (child)
+				set_red(child, false);
+
+			const auto root = static_cast<addr_t>(rd(tree));
+
+			if (root)
+				set_red(root, false);
+
+			THREAD_LOG_INFO("RtlRbRemoveNode(tree=0x{:X}, node=0x{:X})", tree, node);
+		});
+
 	const auto avl_tables = std::make_shared<std::map<addr_t, std::vector<addr_t>>>();
 	const auto avl_tables_mtx = std::make_shared<std::mutex>();
 
@@ -4368,6 +4878,96 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			THREAD_LOG_INFO("EmClientQueryRuleState(rule=0x{:X}, state=0x{:X}, a2=0x{:X}, a3=0x{:X}): "
 				"no rule", rule, state, a2, a3);
 			return STATUS_SUCCESS;
+		});
+
+	state.redirect_ntzw(mod, "LoadDriver",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> service_name) -> NTSTATUS
+		{
+			if (!service_name)
+				return STATUS_INVALID_PARAMETER;
+
+			std::u16string raw_path;
+
+			try
+			{
+				raw_path = win::read_unicode_string(service_name);
+			}
+			catch (const std::exception&)
+			{
+				THREAD_LOG_WARN("ZwLoadDriver(0x{:X}): the service name is unreadable",
+					service_name.address());
+				return STATUS_INVALID_PARAMETER;
+			}
+
+			const auto path = win_registry::normalize_path(raw_path);
+			constexpr std::string_view services_prefix =
+				"system/currentcontrolset/services/";
+
+			if (!path.starts_with(services_prefix) || path.size() == services_prefix.size())
+			{
+				THREAD_LOG_WARN("ZwLoadDriver('{}'): not a service key under {}",
+					narrow_wstring(raw_path), services_prefix);
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+
+			const auto service = path.substr(services_prefix.size());
+
+			if (service.find('/') != std::string_view::npos)
+			{
+				THREAD_LOG_WARN("ZwLoadDriver('{}'): subkeys are not drivers",
+					narrow_wstring(raw_path));
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+
+			auto& proc = *st->sys_proc;
+			auto image_name = service + ".sys";
+
+			if (const auto key = st->reg.open_key(path))
+			{
+				if (const auto value = key->query_value("ImagePath");
+					value && value->type == registry_type::sz && !value->data.empty())
+				{
+					const std::u16string text(
+						reinterpret_cast<const char16_t*>(value->data.data()),
+						value->data.size() / sizeof(char16_t));
+					const auto text_path = narrow_wstring(text);
+					const auto slash = text_path.find_last_of("\\/");
+					if (slash != std::string::npos && slash + 1 < text_path.size())
+						image_name = text_path.substr(slash + 1);
+				}
+			}
+
+			if (auto existing = proc.find_module(image_name))
+			{
+				THREAD_LOG_INFO("ZwLoadDriver('{}'): {} is already loaded at 0x{:X}",
+					narrow_wstring(raw_path), existing->name, existing->addr);
+				return STATUS_SUCCESS;
+			}
+
+			const auto file = proc.open_system_image(image_name);
+
+			if (!file)
+			{
+				THREAD_LOG_WARN("ZwLoadDriver('{}'): {} is not in the guest filesystem",
+					narrow_wstring(raw_path), image_name);
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+
+			const auto driver = krnl::map_img(proc, image_name, file->data(), true);
+
+			if (!driver)
+				return STATUS_INSUFFICIENT_RESOURCES;
+
+			const auto args = st->create_driver(*driver, widen_string(service));
+			const std::uint64_t entry_args[] = {
+				args.driver_object.address(), args.registry_path.address() };
+			const auto status = static_cast<NTSTATUS>(
+				st->calls.call(cpu, driver->entry_point, entry_args));
+
+			THREAD_LOG_INFO("ZwLoadDriver('{}'): ran {}!DriverEntry -> 0x{:X}",
+				narrow_wstring(raw_path), driver->name, status);
+
+			return status;
 		});
 
 	state.redirect(mod, "ZwUnloadDriver",

@@ -417,18 +417,11 @@ void modules::register_ntoskrnl_string_ops(win_kernel_state& state, proc_module&
 			const auto ch = space.read_mem<std::uint8_t>(at);
 			source.write(at + 1);
 
-			const auto buffer = st->pool.allocate(2 * sizeof(char16_t), pool_tag("RtlC"), true);
-
-			if (!buffer)
-				return 0;
-
-			space.write_mem<char16_t>(buffer, static_cast<char16_t>(ch));
-			space.write_mem<char16_t>(buffer + sizeof(char16_t), 0);
-
 			THREAD_LOG_INFO("RtlAnsiCharToUnicodeChar(0x{:X}) -> 0x{:X}: '{}'",
-				at, buffer, narrow_wstring(std::u16string(1, static_cast<char16_t>(ch))));
+				at, static_cast<std::uint32_t>(ch),
+				narrow_wstring(std::u16string(1, static_cast<char16_t>(ch))));
 
-			return buffer;
+			return static_cast<addr_t>(ch);
 		});
 
 	state.redirect(mod, "RtlInitUnicodeStringEx",
