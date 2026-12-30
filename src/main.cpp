@@ -85,7 +85,7 @@ std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
 	
 	static std::unordered_set<addr_t> started_boot_drivers;
 
-	for (const std::string_view boot_name : { "msrpc.sys", "netio.sys", "wpprecorder.sys",
+	for (const std::string_view boot_name : { "mup.sys", "msrpc.sys", "netio.sys", "wpprecorder.sys",
 		"wdfldr.sys", "storport.sys", "hidclass.sys", "classpnp.sys", "ks.sys",
 		"usbport.sys", "portcls.sys", "pciidex.sys", "ataport.sys", "fwpkclnt.sys" })
 	{
@@ -97,7 +97,10 @@ std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
 		const auto boot_service = widen_string(
 			std::string(boot_name.substr(0, boot_name.find('.'))));
 		const auto boot_args = kernel.create_driver(*boot, boot_service);
-		const auto dll_init = boot->find_export("DllInitialize");
+		auto dll_init = boot->find_export("DllInitialize");
+
+		if (boot_name == "mup.sys")
+			dll_init.reset();
 		const auto boot_entry = win.create_kernel_thread(cpu,
 			dll_init.value_or(boot->entry_point));
 

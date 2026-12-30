@@ -1744,6 +1744,13 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		return STATUS_SUCCESS;
 	});
 
+	state.redirect(mod, "FsRtlRegisterMupCalls",
+		[](vcpu&, const addr_t registration) -> NTSTATUS
+	{
+		THREAD_LOG_INFO("FsRtlRegisterMupCalls(registration=0x{:X}) -> 0", registration);
+		return STATUS_SUCCESS;
+	});
+
 	
 	
 	const auto expand_caller = std::make_shared<guest_caller>();
@@ -2969,14 +2976,20 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 
 			if (previous_affinity)
 			{
-				
-				space.write_mem<std::uint64_t>(previous_affinity, 1);
-				space.write_mem<std::uint16_t>(previous_affinity + 8, 0);
-				space.write_mem<std::uint64_t>(previous_affinity + 10, 0);
+				_GROUP_AFFINITY previous{};
+				previous.Mask = affinity_mask(cpu.emu()->cpus().size());
+				previous.Group = 0;
+				space.write_mem(previous_affinity, &previous, sizeof(previous));
 			}
 
 			THREAD_LOG_INFO("KeSetSystemGroupAffinityThread(affinity=0x{:X}, previous=0x{:X})",
 				affinity, previous_affinity);
+		});
+
+	state.redirect(mod, "KeRevertToUserGroupAffinityThread",
+		[](vcpu&, const addr_t previous_affinity)
+		{
+			THREAD_LOG_INFO("KeRevertToUserGroupAffinityThread(previous=0x{:X})", previous_affinity);
 		});
 
 	state.redirect(mod, "IoGetStackLimits",
@@ -4301,12 +4314,34 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		});
 
 	state.redirect(mod, "SeConvertStringSecurityDescriptorToSecurityDescriptor",
-		[make_empty_descriptor](vcpu& cpu, emu_object<_UNICODE_STRING> sddl,
+		[make_empty_descriptor](vcpu& cpu, const addr_t sddl_address,
 			const std::uint32_t revision, emu_object<addr_t> security_descriptor,
 			emu_object<std::uint32_t> security_descriptor_size) -> NTSTATUS
 		{
 			if (!security_descriptor)
 				return STATUS_INVALID_PARAMETER;
+
+			std::u16string sddl_text;
+
+			try
+			{
+				if (sddl_address)
+					sddl_text = win::read_unicode_string(*cpu.curr_addr_space(),
+						emu_object<_UNICODE_STRING>(*cpu.curr_addr_space(), sddl_address).read());
+			}
+			catch (const std::exception&)
+			{
+				THREAD_LOG_WARN("SeConvertStringSecurityDescriptorToSecurityDescriptor("
+					"0x{:X}): the SDDL string is unreadable", sddl_address);
+				return STATUS_INVALID_PARAMETER;
+			}
+
+			if (!sddl_address || sddl_text.empty())
+			{
+				THREAD_LOG_WARN("SeConvertStringSecurityDescriptorToSecurityDescriptor("
+					"0x{:X}): empty or null SDDL string", sddl_address);
+				return STATUS_INVALID_PARAMETER;
+			}
 
 			const auto addr = make_empty_descriptor(cpu);
 
@@ -4320,7 +4355,7 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 
 			THREAD_LOG_WARN("SeConvertStringSecurityDescriptorToSecurityDescriptor('{}', rev={}): "
 				"SDDL is not parsed here, so the descriptor at 0x{:X} carries no DACL",
-				narrow_wstring(win::read_unicode_string(sddl)), revision, addr);
+				narrow_wstring(sddl_text), revision, addr);
 
 			return STATUS_SUCCESS;
 		});
