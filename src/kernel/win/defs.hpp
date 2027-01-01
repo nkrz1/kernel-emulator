@@ -58,6 +58,9 @@ static_assert(sizeof(_RTL_OSVERSIONINFOEXW) == 0x11C);
 
 inline constexpr std::uint32_t ver_platform_win32_nt = 2;
 inline constexpr std::uint8_t ver_nt_workstation = 1;
+inline constexpr std::uint32_t ver_suite_terminal = 0x10;
+inline constexpr std::uint32_t ver_suite_singleuser_ts = 0x100;
+inline constexpr std::uint32_t win_suite_mask = ver_suite_terminal | ver_suite_singleuser_ts;
 
 
 struct context_flags

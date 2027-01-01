@@ -109,11 +109,11 @@ public:
 	[[nodiscard]] bool is_sleeping() const { return clock::now() < sleep_until_; }
 
 	
-	[[nodiscard]] virtual bool is_ready(vcpu&) { return started_ && !is_sleeping(); }
+	[[nodiscard]] virtual bool is_ready(vcpu&) { return started_ && !is_sleeping() && !finished_; }
 
 	
 	
-	[[nodiscard]] virtual bool may_run() const { return started_ && !is_sleeping(); }
+	[[nodiscard]] virtual bool may_run() const { return started_ && !is_sleeping() && !finished_; }
 
 	
 	void start();
@@ -281,6 +281,12 @@ public:
 		}
 
 		cv_.notify_all();
+	}
+
+	void reset()
+	{
+		std::scoped_lock lock(mtx_);
+		stopped_ = false;
 	}
 
 	static void yield_current(vcpu& cpu)

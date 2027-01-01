@@ -261,6 +261,87 @@ void modules::register_ntoskrnl_crt_ops(win_kernel_state& state, proc_module& mo
 			return 0;
 		});
 
+	state.redirect(mod, "wcscpy",
+		[](vcpu& cpu, const addr_t destination, std::u16string source) -> addr_t
+		{
+			if (!destination)
+				return 0;
+
+			guest::write_wstring_buffer(*cpu.curr_addr_space(), destination,
+				source.size() + 1, source);
+
+			THREAD_LOG_INFO("wcscpy(dest=0x{:X}, '{}')",
+				destination, narrow_wstring(source));
+
+			return destination;
+		});
+
+	state.redirect(mod, "wcsnlen",
+		[](vcpu& cpu, const addr_t str, const std::uint64_t max_count) -> std::uint64_t
+		{
+			if (!str || !max_count)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			std::uint64_t n = 0;
+
+			while (n < max_count && space.read_mem<char16_t>(str + n * sizeof(char16_t)))
+				++n;
+
+			THREAD_LOG_INFO("wcsnlen(0x{:X}, {}) -> {}", str, max_count, n);
+			return n;
+		});
+
+	state.redirect(mod, "wcschr",
+		[](vcpu& cpu, const addr_t str, const std::int32_t c) -> addr_t
+		{
+			if (!str)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto wanted = static_cast<char16_t>(c);
+
+			for (addr_t at = str; ; at += static_cast<addr_t>(sizeof(char16_t)))
+			{
+				const auto ch = space.read_mem<char16_t>(at);
+
+				if (ch == wanted)
+					return at;
+
+				if (!ch)
+					return 0;
+			}
+		});
+
+	state.redirect(mod, "_wcsupr",
+		[](vcpu& cpu, const addr_t str) -> addr_t
+		{
+			if (!str)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			std::u16string text;
+
+			for (addr_t at = str; ; at += static_cast<addr_t>(sizeof(char16_t)))
+			{
+				auto ch = space.read_mem<char16_t>(at);
+
+				if (!ch)
+					break;
+
+				if (ch >= u'a' && ch <= u'z')
+					ch = static_cast<char16_t>(ch - 32);
+
+				text.push_back(ch);
+			}
+
+			if (!text.empty())
+				space.write_mem(str, text.data(), text.size() * sizeof(char16_t));
+
+			THREAD_LOG_INFO("_wcsupr(0x{:X}) -> '{}'", str, narrow_wstring(text));
+			return str;
+		});
+
 	state.redirect(mod, "wcscat_s",
 		[](vcpu& cpu, const addr_t destination, const std::uint64_t size_in_words,
 			std::u16string source) -> std::int32_t
@@ -420,6 +501,63 @@ void modules::register_ntoskrnl_crt_ops(win_kernel_state& state, proc_module& mo
 
 			THREAD_LOG_INFO("_vsnprintf(dest=0x{:X}, {}, format='{}') -> '{}' ({})",
 				destination, count, format, text, written);
+
+			return written;
+		});
+
+	state.redirect(mod, "sprintf_s",
+		[](vcpu& cpu, const addr_t destination, const std::uint64_t size_in_bytes,
+			std::string format) -> std::int32_t
+		{
+			auto& space = *cpu.curr_addr_space();
+			const auto text = guest::vsprintf(space, format, varargs(cpu, 3));
+
+			std::int32_t written = -1;
+
+			if (destination && size_in_bytes)
+			{
+				if (text.size() < size_in_bytes)
+				{
+					space.write_mem(destination, text.c_str(), text.size() + 1);
+					written = static_cast<std::int32_t>(text.size());
+				}
+				else
+				{
+					space.write_mem<char>(destination, 0);
+				}
+			}
+
+			THREAD_LOG_INFO("sprintf_s(dest=0x{:X}, {}, format='{}') -> '{}' ({})",
+				destination, size_in_bytes, format, text, written);
+
+			return written;
+		});
+
+	state.redirect(mod, "vsprintf_s",
+		[](vcpu& cpu, const addr_t destination, const std::uint64_t size_in_bytes,
+			std::string format, const addr_t arg_list) -> std::int32_t
+		{
+			auto& space = *cpu.curr_addr_space();
+			const auto text = guest::vsprintf(space, format,
+				guest::va_list_args(space, arg_list));
+
+			std::int32_t written = -1;
+
+			if (destination && size_in_bytes)
+			{
+				if (text.size() < size_in_bytes)
+				{
+					space.write_mem(destination, text.c_str(), text.size() + 1);
+					written = static_cast<std::int32_t>(text.size());
+				}
+				else
+				{
+					space.write_mem<char>(destination, 0);
+				}
+			}
+
+			THREAD_LOG_INFO("vsprintf_s(dest=0x{:X}, {}, format='{}') -> '{}' ({})",
+				destination, size_in_bytes, format, text, written);
 
 			return written;
 		});

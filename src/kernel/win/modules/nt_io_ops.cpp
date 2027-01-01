@@ -280,6 +280,9 @@ open_result open_file(win_kernel_state& state, const std::string& path,
 	if (path.empty())
 		return { STATUS_OBJECT_NAME_INVALID, 0 };
 
+	if (path.starts_with("device/") || path.starts_with("/device/"))
+		return { STATUS_OBJECT_NAME_NOT_FOUND, 0 };
+
 	const bool is_directory = state.fs.dir_exists(path);
 	const bool existed = state.fs.exists(path) || is_directory;
 

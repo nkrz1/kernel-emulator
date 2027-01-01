@@ -54,6 +54,44 @@ void modules::register_tdi(win_kernel_state& state, proc_module& mod)
 			return STATUS_SUCCESS;
 		});
 
+	state.redirect(mod, "TdiRegisterProvider",
+		[](vcpu&, const addr_t provider_characteristics, const addr_t provider_handle,
+			const std::uint32_t version) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("TdiRegisterProvider(characteristics=0x{:X}, handle=0x{:X}, "
+				"tdi {}) -> success: no transport here",
+				provider_characteristics, provider_handle, version);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "TdiProviderReady",
+		[](vcpu&)
+		{
+			THREAD_LOG_INFO("TdiProviderReady(): no transport here");
+		});
+
+	state.redirect(mod, "TdiIsIPTransportSupported",
+		[](vcpu&, const addr_t a0, const addr_t a1, const addr_t a2) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("TdiIsIPTransportSupported(0x{:X}, 0x{:X}, 0x{:X}) -> true",
+				a0, a1, a2);
+			return 1;
+		});
+
+	state.redirect(mod, "_guard_check_icall_nop",
+		[](vcpu&, const addr_t target)
+		{
+			THREAD_LOG_INFO("_guard_check_icall_nop(0x{:X})", target);
+		});
+
+	state.redirect(mod, "TdiGet9FTriageBlock",
+		[](vcpu&, const addr_t a0, const addr_t a1, const addr_t a2) -> addr_t
+		{
+			THREAD_LOG_INFO("TdiGet9FTriageBlock(0x{:X}, 0x{:X}, 0x{:X}) -> 0: no triage block here",
+				a0, a1, a2);
+			return 0;
+		});
+
 	state.redirect(mod, "TdiDeregisterNotificationHandler",
 		[](vcpu&, const addr_t binding_handle) -> NTSTATUS
 		{

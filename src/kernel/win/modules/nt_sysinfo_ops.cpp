@@ -35,6 +35,7 @@ enum system_information_class : std::uint32_t
 	system_logical_processor_and_group_information = 107,
 	system_boot_entropy_information = 117,
 	system_shadow_stack_information = 183,
+	system_spaces_boot_information = 214,
 
 	
 	system_emulation_basic_information = 62,
@@ -874,6 +875,19 @@ void modules::register_ntoskrnl_sysinfo_ops(win_kernel_state& state, proc_module
 			THREAD_LOG_INFO("NtQuerySystemInformation(SystemIsolatedUserModeInformation): "
 				"no VBS, no HVCI");
 
+			return STATUS_SUCCESS;
+		}
+
+		case system_spaces_boot_information:
+		{
+			if (return_length)
+				return_length.write(0);
+
+			THREAD_LOG_INFO("NtQuerySystemInformation(SystemSpacesBootInformation): "
+				"not a storage-spaces boot (0 bytes)");
+
+			(void)system_information;
+			(void)length;
 			return STATUS_SUCCESS;
 		}
 

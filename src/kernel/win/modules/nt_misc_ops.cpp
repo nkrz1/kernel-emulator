@@ -7,6 +7,9 @@
 #include "../string.hpp"
 #include "../thread.hpp"
 #include "../types.hpp"
+#include "../defs.hpp"
+#include "../irp.hpp"
+#include "../mdl.hpp"
 #include "../../../emu/guest_call.hpp"
 #include "../../../util/log.hpp"
 #include "../../../util/string.hpp"
@@ -188,9 +191,75 @@ NTSTATUS add_ace(vcpu& cpu, const addr_t acl, const std::uint32_t revision,
 }
 
 
+struct lookaside_default_stub
+{
+	std::mutex mtx;
+	addr_t page = 0;
+	addr_t allocate = 0;
+	addr_t free_fn = 0;
+};
+
+void ensure_lookaside_default_stubs(vcpu& cpu, win_kernel_state& st,
+	const std::shared_ptr<lookaside_default_stub>& s)
+{
+	std::scoped_lock lock(s->mtx);
+
+	if (s->page)
+		return;
+
+	auto& space = st.kernel_space();
+	const auto page = space.alloc(0x1000, prot_rw | prot_exec | prot_supervisor);
+
+	if (!page)
+		return;
+
+	const std::vector<std::uint8_t> bytes(0x1000, 0xC3);
+	space.write_mem(page, bytes.data(), bytes.size());
+	s->page = page;
+	s->allocate = page;
+	s->free_fn = page + 1;
+
+	auto* stp = &st;
+	st.emu().hook_code(page, page + bytes.size() - 1,
+		[s, stp](vcpu& hook_cpu, const addr_t addr, std::size_t)
+		{
+			const auto conv = hook_cpu.emu()->call_conv();
+
+			if (!conv)
+				return;
+
+			if (addr == s->allocate)
+			{
+				const auto size = conv->arg<std::uint64_t>(hook_cpu, 1);
+				const auto tag = conv->arg<std::uint32_t>(hook_cpu, 2);
+				const auto lookaside = conv->arg<addr_t>(hook_cpu, 3);
+				const auto allocated = stp->pool.allocate(
+					size ? static_cast<std::size_t>(size) : 0x10,
+					tag ? tag : pool_tag("Look"), true);
+
+				THREAD_LOG_INFO("lookaside default allocate(size={}, tag='{}', list=0x{:X}) -> 0x{:X}",
+					size, pool_tag_name(tag), lookaside, allocated);
+
+				conv->ret(hook_cpu, allocated);
+			}
+			else
+			{
+				const auto entry = conv->arg<addr_t>(hook_cpu, 0);
+
+				if (entry)
+					stp->pool.free(entry);
+
+				conv->ret(hook_cpu, std::uint64_t{ 0 });
+			}
+
+			hook_cpu.set_pc(hook_cpu.emu()->arch()->ret_addr(hook_cpu));
+		});
+}
+
 void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& mod)
 {
 	auto* st = &state;
+	const auto lookaside_stubs = std::make_shared<lookaside_default_stub>();
 
 	
 	state.redirect(mod, "KeBugCheck",
@@ -287,6 +356,42 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 				"routine 0x{:X} runs as tid={}",
 				apc.address(), system_argument1, system_argument2, increment, normal, t->id());
 
+			return true;
+		});
+
+	state.redirect(mod, "KeInitializeQueue",
+		[](vcpu&, const addr_t queue, const std::uint32_t maximum_threads) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("KeInitializeQueue(queue=0x{:X}, max_threads={}): nothing here "
+				"queues work items", queue, maximum_threads);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "KeRemoveQueue",
+		[](vcpu& cpu, const addr_t queue, const addr_t wait_mode,
+			emu_object<std::int64_t> timeout) -> addr_t
+		{
+			THREAD_LOG_INFO("KeRemoveQueue(queue=0x{:X}): nothing here queues work items, so "
+				"this thread waits forever", queue);
+			(void)wait_mode;
+			(void)timeout;
+
+			if (const auto t = std::dynamic_pointer_cast<win_thread>(cpu.thread()))
+			{
+				win_thread::wait_state w{};
+				w.all = false;
+				t->begin_wait(std::move(w));
+				thread_scheduler::yield_current(cpu);
+			}
+
+			return 0;
+		});
+
+	state.redirect(mod, "ExTryQueueWorkItem",
+		[](vcpu&, const addr_t work_item, const std::uint32_t priority) -> bool
+		{
+			THREAD_LOG_INFO("ExTryQueueWorkItem(item=0x{:X}, priority={}): accepted, and nothing "
+				"here runs work items", work_item, priority);
 			return true;
 		});
 
@@ -557,6 +662,14 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return STATUS_SUCCESS;
 		};
 
+	state.redirect(mod, "IoCreateDriver",
+		[](vcpu&, [[maybe_unused]] const addr_t driver_name,
+			[[maybe_unused]] const addr_t init_routine) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoCreateDriver(0x{:X}, 0x{:X}) -> 0 (stub)", driver_name, init_routine);
+			return STATUS_SUCCESS;
+		});
+
 	state.redirect(mod, "IoCreateDevice",
 		[create_device](vcpu& cpu, emu_object<_DRIVER_OBJECT> driver_object,
 			const std::uint32_t device_extension_size,
@@ -798,8 +911,10 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return 0;
 		});
 
+	const auto acpi_tables = std::make_shared<std::map<std::uint32_t, addr_t>>();
+
 	state.redirect(mod, "HalpAcpiGetTable",
-		[](vcpu&, const std::uint32_t signature, const addr_t oem_id,
+		[st, acpi_tables](vcpu& cpu, const std::uint32_t signature, const addr_t oem_id,
 			const addr_t oem_table_id) -> addr_t
 		{
 			const char name[5] = {
@@ -810,11 +925,43 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 				'\0'
 			};
 
-			THREAD_LOG_WARN("HalpAcpiGetTable(signature='{}', oem_id=0x{:X}, oem_table_id=0x{:X}): "
-				"there is no ACPI here",
-				name, oem_id, oem_table_id);
+			if (const auto it = acpi_tables->find(signature); it != acpi_tables->end())
+				return it->second;
 
-			return 0;
+			auto& space = *cpu.curr_addr_space();
+			constexpr std::size_t table_size = 36;
+			const auto table = st->kernel_space().alloc(table_size,
+				prot_rw | prot_supervisor);
+
+			if (!table)
+				return 0;
+
+			std::vector<std::uint8_t> bytes(table_size, 0);
+			std::memcpy(bytes.data(), name, 4);
+			const auto length = static_cast<std::uint32_t>(table_size);
+			std::memcpy(bytes.data() + 4, &length, sizeof(length));
+			bytes[8] = 2;
+			std::memcpy(bytes.data() + 10, "KERNEL", 6);
+			std::memcpy(bytes.data() + 16, name, 4);
+			const std::uint32_t one = 1;
+			std::memcpy(bytes.data() + 24, &one, sizeof(one));
+			std::memcpy(bytes.data() + 28, "KMUL", 4);
+			std::memcpy(bytes.data() + 32, &one, sizeof(one));
+
+			std::uint8_t sum = 0;
+
+			for (const auto b : bytes)
+				sum = static_cast<std::uint8_t>(sum + b);
+
+			bytes[9] = static_cast<std::uint8_t>(0 - sum);
+			space.write_mem(table, bytes.data(), bytes.size());
+			(*acpi_tables)[signature] = table;
+
+			THREAD_LOG_INFO("HalpAcpiGetTable(signature='{}', oem_id=0x{:X}, oem_table_id=0x{:X}) "
+				"-> minimal table at 0x{:X} ({} bytes)", name, oem_id, oem_table_id, table,
+				table_size);
+
+			return table;
 		});
 
 	
@@ -1403,7 +1550,7 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		const std::uint16_t present_bit, const std::uint16_t defaulted_bit,
 		const bool present, const bool defaulted, const char* const what) -> NTSTATUS
 	{
-		if (!descriptor || (present && !acl))
+		if (!descriptor)
 			return STATUS_INVALID_PARAMETER;
 
 		auto& space = *cpu.curr_addr_space();
@@ -1530,6 +1677,18 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return status;
 		});
 
+	state.redirect(mod, "RtlAddAccessAllowedAceEx",
+		[](vcpu& cpu, const addr_t acl, const std::uint32_t revision, const std::uint32_t flags,
+			const std::uint32_t mask, const addr_t sid) -> NTSTATUS
+		{
+			const auto status = add_ace(cpu, acl, revision, 0,
+				static_cast<std::uint8_t>(flags), mask, sid);
+
+			THREAD_LOG_INFO("RtlAddAccessAllowedAceEx(0x{:X}, rev={}, flags=0x{:X}, mask=0x{:X}, "
+				"sid=0x{:X}) -> {}", acl, revision, flags, mask, sid, status);
+			return status;
+		});
+
 	state.redirect(mod, "RtlAddMandatoryAce",
 		[](vcpu& cpu, const addr_t acl, const std::uint32_t revision, const std::uint32_t flags,
 			const addr_t sid, const std::uint32_t ace_type, const std::uint32_t mask) -> NTSTATUS
@@ -1581,22 +1740,10 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		});
 
 	state.redirect(mod, "RtlQueryFeatureConfigurationChangeStamp",
-		[](vcpu& cpu, const addr_t change_stamp) -> NTSTATUS
+		[](vcpu&) -> std::uint64_t
 		{
-			THREAD_LOG_INFO("RtlQueryFeatureConfigurationChangeStamp(0x{:X})", change_stamp);
-
-			try
-			{
-				if (change_stamp)
-					cpu.curr_addr_space()->write_mem<std::uint64_t>(change_stamp, 1);
-			}
-			catch (const std::exception&)
-			{
-				THREAD_LOG_INFO("RtlQueryFeatureConfigurationChangeStamp(0x{:X}): pointer not mapped, skipped",
-					change_stamp);
-			}
-
-			return STATUS_SUCCESS;
+			THREAD_LOG_INFO("RtlQueryFeatureConfigurationChangeStamp() -> 1");
+			return 1;
 		});
 
 	state.redirect(mod, "RtlQueryFeatureConfiguration",
@@ -1837,23 +1984,23 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 
 	
 	
-	auto init_lookaside = [](vcpu& cpu, const addr_t lookaside, const std::uint32_t type,
-		const std::uint32_t size, const std::uint32_t tag, const std::uint32_t maximum_depth,
-		const addr_t allocate, const addr_t free_fn)
+	auto init_lookaside = [st, lookaside_stubs](vcpu& cpu, const addr_t lookaside,
+		const std::uint32_t type, const std::uint32_t size, const std::uint32_t tag,
+		const std::uint32_t maximum_depth, const addr_t allocate, const addr_t free_fn)
 	{
 		auto& space = *cpu.curr_addr_space();
 
-		
-		
-		
+		if (!allocate || !free_fn)
+			ensure_lookaside_default_stubs(cpu, *st, lookaside_stubs);
+
 		_GENERAL_LOOKASIDE_POOL list{};
 		list.Depth = 0;
 		list.MaximumDepth = static_cast<std::uint16_t>(maximum_depth);
 		list.Type = static_cast<_POOL_TYPE>(type);
 		list.Tag = tag;
 		list.Size = size;
-		list.Allocate = guest_ptr<void>(allocate);
-		list.Free = guest_ptr<void>(free_fn);
+		list.Allocate = guest_ptr<void>(allocate ? allocate : lookaside_stubs->allocate);
+		list.Free = guest_ptr<void>(free_fn ? free_fn : lookaside_stubs->free_fn);
 
 		space.write_mem(lookaside, list);
 		space.write_mem(lookaside + offsetof(_GENERAL_LOOKASIDE_POOL, ListEntry),
@@ -2769,6 +2916,11 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 				return 0;
 
 			auto& space = *cpu.curr_addr_space();
+			const auto control = space.read_mem<std::uint16_t>(security_descriptor + 2);
+
+			if (!(control & 0x8000))
+				return 0x40;
+
 			std::size_t end = 0x14;
 
 			for (const std::uint32_t at : { 4u, 8u })
@@ -2859,6 +3011,20 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		space.write_mem<std::uint64_t>(head, (depth & 0xFFFF) | ((sequence & 0xFFFFFFFFFFFFULL) << 16));
 		space.write_mem<std::uint64_t>(head + 8, next & ~0xFULL);
 	};
+
+	state.redirect(mod, "FirstEntrySList",
+		[read_slist](vcpu& cpu, const addr_t head) -> addr_t
+		{
+			if (!head)
+				return 0;
+
+			std::uint64_t depth = 0, seq = 0;
+			addr_t next = 0;
+			read_slist(cpu, head, depth, seq, next);
+
+			THREAD_LOG_INFO("FirstEntrySList(0x{:X}) -> 0x{:X}", head, next);
+			return next;
+		});
 
 	state.redirect(mod, "RtlpInterlockedPushEntrySList",
 		[read_slist, write_slist](vcpu& cpu, const addr_t head, const addr_t entry) -> addr_t
@@ -3221,6 +3387,26 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			THREAD_LOG_INFO("RtlSetBit(0x{:X}, {})", bitmap, bit);
 		});
 
+	state.redirect(mod, "RtlTestBit",
+		[](vcpu& cpu, const addr_t bitmap, const std::uint32_t bit) -> bool
+		{
+			if (!bitmap)
+				return false;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto size = space.read_mem<std::uint32_t>(bitmap);
+			const auto buffer = space.read_mem<std::uint64_t>(bitmap + 8);
+
+			if (!buffer || bit >= size)
+				return false;
+
+			const auto at = buffer + (bit / 32) * 4;
+			const auto word = space.read_mem<std::uint32_t>(at);
+			const bool set = (word & (1u << (bit % 32))) != 0;
+			THREAD_LOG_INFO("RtlTestBit(0x{:X}, {}) -> {}", bitmap, bit, set);
+			return set;
+		});
+
 	state.redirect(mod, "RtlCopySid",
 		[](vcpu& cpu, const std::uint32_t destination_length, const addr_t destination,
 			const addr_t source) -> bool
@@ -3359,9 +3545,12 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return handle ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 		});
 
+	auto power_callback_stub = std::make_shared<addr_t>(0);
+	auto power_callback_mtx = std::make_shared<std::mutex>();
+
 	state.redirect_ntzw(mod, "PowerInformation",
-		[](vcpu& cpu, const std::uint32_t level, const addr_t input,
-			const std::uint32_t input_length, const addr_t output,
+		[st, power_callback_stub, power_callback_mtx](vcpu& cpu, const std::uint32_t level,
+			const addr_t input, const std::uint32_t input_length, const addr_t output,
 			const std::uint32_t output_length) -> NTSTATUS
 		{
 			
@@ -3372,6 +3561,55 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 				THREAD_LOG_INFO("NtPowerInformation(level=87: sleep-study helper block) -> "
 					"not supported");
 				return STATUS_NOT_SUPPORTED;
+			}
+
+			if (level == 67 && output && output_length)
+			{
+				addr_t stub = 0;
+				{
+					std::scoped_lock lock(*power_callback_mtx);
+
+					if (!*power_callback_stub)
+					{
+						auto& space = st->kernel_space();
+						const auto page = space.alloc(0x1000,
+							prot_rw | prot_exec | prot_supervisor);
+
+						if (page)
+						{
+							const std::vector<std::uint8_t> ret_bytes(0x1000, 0xC3);
+							space.write_mem(page, ret_bytes.data(), ret_bytes.size());
+
+							st->emu().hook_code(page, page + 0xfff,
+								[](vcpu& stub_cpu, const addr_t, std::size_t)
+								{
+									if (const auto conv = stub_cpu.emu()->call_conv())
+										conv->ret(stub_cpu, std::uint64_t{ 0 });
+
+									stub_cpu.set_pc(stub_cpu.emu()->arch()->ret_addr(stub_cpu));
+								});
+
+							*power_callback_stub = page;
+						}
+					}
+
+					stub = *power_callback_stub;
+				}
+
+				if (stub && output_length <= 0x10000)
+				{
+					std::vector<std::uint8_t> callbacks(output_length, 0);
+
+					for (std::size_t off = 0; off + sizeof(addr_t) <= callbacks.size();
+						off += sizeof(addr_t))
+						std::memcpy(callbacks.data() + off, &stub, sizeof(stub));
+
+					cpu.curr_addr_space()->write_mem(output, callbacks.data(), callbacks.size());
+
+					THREAD_LOG_INFO("NtPowerInformation(level=67: PDC callbacks) -> {} callback slot(s) "
+						"-> stub 0x{:X}", callbacks.size() / sizeof(addr_t), stub);
+					return STATUS_SUCCESS;
+				}
 			}
 
 			if (output && output_length && output_length <= 0x10000)
@@ -3991,6 +4229,59 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			THREAD_LOG_INFO("RtlRbRemoveNode(tree=0x{:X}, node=0x{:X})", tree, node);
 		});
 
+	state.redirect(mod, "RtlGetSuiteMask",
+		[](vcpu&) -> std::uint32_t
+		{
+			THREAD_LOG_INFO("RtlGetSuiteMask() -> 0x{:X}", win_suite_mask);
+
+			return win_suite_mask;
+		});
+
+	state.redirect(mod, "PsGetProcessDxgProcess",
+		[](vcpu&, emu_object<_EPROCESS> process) -> addr_t
+		{
+			if (!process)
+			{
+				THREAD_LOG_WARN("PsGetProcessDxgProcess: null process");
+				return 0;
+			}
+
+			const auto dxg = guest_va(process.field(&_EPROCESS::DxgProcess).read());
+
+			THREAD_LOG_INFO("PsGetProcessDxgProcess(0x{:X}) -> 0x{:X}",
+				process.address(), dxg);
+
+			return dxg;
+		});
+
+	state.redirect(mod, "PsSetProcessDxgProcess",
+		[](vcpu&, emu_object<_EPROCESS> process, addr_t dxg)
+		{
+			if (!process)
+			{
+				THREAD_LOG_WARN("PsSetProcessDxgProcess: null process");
+				return;
+			}
+
+			process.field(&_EPROCESS::DxgProcess)
+				.write(reinterpret_cast<void*>(static_cast<std::uintptr_t>(dxg)));
+
+			THREAD_LOG_INFO("PsSetProcessDxgProcess(0x{:X}, 0x{:X})",
+				process.address(), dxg);
+		});
+
+	state.redirect(mod, "RtlIsNtDdiVersionAvailable",
+		[](vcpu&, const std::uint32_t version) -> std::uint8_t
+		{
+			constexpr std::uint32_t current_ntddi = 0x0A00000F;
+			const bool available = version <= current_ntddi;
+
+			THREAD_LOG_INFO("RtlIsNtDdiVersionAvailable(0x{:X}) -> {}", version,
+				available);
+
+			return available ? 1 : 0;
+		});
+
 	const auto avl_tables = std::make_shared<std::map<addr_t, std::vector<addr_t>>>();
 	const auto avl_tables_mtx = std::make_shared<std::mutex>();
 
@@ -4377,13 +4668,32 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		[](vcpu&, const addr_t state_name, const addr_t name, const addr_t session_id,
 			const addr_t callback, const addr_t context, const addr_t callback_context) -> NTSTATUS
 		{
-			THREAD_LOG_INFO("ExSubscribeWnfStateChange(name=0x{:X}, callback=0x{:X}): "
+			THREAD_LOG_INFO("ExSubscribeWnfStateChange(name=0x{:X}, callback=0x{:X}) -> 0: "
 				"no WNF state changes happen here", name, callback);
 			(void)state_name;
 			(void)session_id;
 			(void)context;
 			(void)callback_context;
-			return STATUS_NOT_SUPPORTED;
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "ExQueryWnfStateData",
+		[](vcpu& cpu, const addr_t state_name, const addr_t type_id, const addr_t explicit_scope,
+			const addr_t change_stamp, const addr_t buffer,
+			const addr_t buffer_size) -> NTSTATUS
+		{
+			auto& space = *cpu.curr_addr_space();
+
+			if (change_stamp)
+				space.write_mem<std::uint32_t>(change_stamp, 0);
+			if (buffer_size)
+				space.write_mem<std::uint32_t>(buffer_size, 0);
+
+			THREAD_LOG_INFO("ExQueryWnfStateData(name=0x{:X}, type=0x{:X}, scope=0x{:X}, "
+				"buffer=0x{:X}): nothing here publishes a state name",
+				state_name, type_id, explicit_scope, buffer);
+
+			return STATUS_OBJECT_NAME_NOT_FOUND;
 		});
 
 	state.redirect(mod, "FsRtlQueryMaximumVirtualDiskNestingLevel",
@@ -4469,6 +4779,62 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 			return target_device;
 		});
 
+	state.redirect(mod, "IoDetachDevice",
+		[](vcpu&, emu_object<_DEVICE_OBJECT> target_device)
+		{
+			THREAD_LOG_INFO("IoDetachDevice(0x{:X})", target_device.address());
+		});
+
+	state.redirect(mod, "IoRegisterDeviceInterface",
+		[](vcpu& cpu, const addr_t physical_device, const addr_t class_guid,
+			const addr_t reference_string, emu_object<_UNICODE_STRING> symbolic_link_out) -> NTSTATUS
+		{
+			if (symbolic_link_out)
+			{
+				_UNICODE_STRING empty{};
+				symbolic_link_out.write(empty);
+			}
+
+			THREAD_LOG_INFO("IoRegisterDeviceInterface(device=0x{:X}, guid=0x{:X}) -> success: "
+				"no interface name here", physical_device, class_guid);
+			(void)reference_string;
+			(void)cpu;
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoSetDeviceInterfaceState",
+		[](vcpu&, const addr_t symbolic_link, const bool enable) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoSetDeviceInterfaceState(link=0x{:X}, enable={}) -> success: "
+				"no interface state here", symbolic_link, enable);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoRegisterLastChanceShutdownNotification",
+		[](vcpu&, const addr_t device_object) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoRegisterLastChanceShutdownNotification(device=0x{:X}) -> success: "
+				"nothing here shuts down", device_object);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoInvalidateDeviceState",
+		[](vcpu&, const addr_t physical_device)
+		{
+			THREAD_LOG_INFO("IoInvalidateDeviceState(device=0x{:X}): no PnP manager here",
+				physical_device);
+		});
+
+	state.redirect(mod, "ExGetSystemFirmwareTable",
+		[](vcpu&, const std::uint32_t provider, const std::uint32_t table_id,
+			const addr_t buffer, const std::uint32_t buffer_size) -> std::uint32_t
+		{
+			THREAD_LOG_INFO("ExGetSystemFirmwareTable(provider=0x{:X}, id=0x{:X}, size={}): "
+				"no firmware table here", provider, table_id, buffer_size);
+			(void)buffer;
+			return 0;
+		});
+
 	state.redirect(mod, "IoCsqInitialize",
 		[](vcpu&, const addr_t csq, const addr_t insert_irp, const addr_t remove_irp,
 			const addr_t peek_next_irp, const addr_t acquire_lock, const addr_t release_lock,
@@ -4531,18 +4897,44 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 		});
 
 	state.redirect(mod, "IoReportDetectedDevice",
-		[](vcpu&, const addr_t driver_object, const addr_t interface_type, const addr_t bus_number,
+		[st](vcpu&, const addr_t driver_object, const addr_t interface_type, const addr_t bus_number,
 			const addr_t slot_number, const addr_t resource_list, const addr_t resource_requirements,
-			const addr_t raw_device, const addr_t device_object_out) -> NTSTATUS
+			const addr_t raw_device, emu_object<addr_t> device_object_out) -> NTSTATUS
 		{
-			THREAD_LOG_INFO("IoReportDetectedDevice(driver=0x{:X}, bus={}, slot={}) -> "
-				"not supported: no PnP manager here", driver_object, bus_number, slot_number);
+			auto& space = st->kernel_space();
+
+			auto host = std::make_shared<device_host>();
+			host->driver_object = driver_object;
+
+			const auto body_size = sizeof(_DEVICE_OBJECT) + 0x100;
+			const std::vector<std::uint8_t> body(body_size, 0);
+			const auto addr = st->objs.create_object(0, body.data(), body.size(),
+				std::move(host), prot_rw | prot_supervisor);
+
+			if (!addr)
+				return STATUS_INSUFFICIENT_RESOURCES;
+
+			_DEVICE_OBJECT device{};
+			device.Type = io_type_device;
+			device.Size = static_cast<unsigned short>(body_size);
+			device.ReferenceCount = 1;
+			device.DriverObject = guest_ptr<_DRIVER_OBJECT>(driver_object);
+			device.DeviceType = 0x22;
+			device.StackSize = 1;
+			device.DeviceExtension = guest_ptr<void>(addr + sizeof(_DEVICE_OBJECT));
+
+			emu_object<_DEVICE_OBJECT>(space, addr).write(device);
+			if (device_object_out)
+				device_object_out.write(addr);
+
+			THREAD_LOG_INFO("IoReportDetectedDevice(driver=0x{:X}, bus={}, slot={}) -> device=0x{:X}: "
+				"no PnP manager here, the device stays idle",
+				driver_object, bus_number, slot_number, addr);
 			(void)interface_type;
 			(void)resource_list;
 			(void)resource_requirements;
 			(void)raw_device;
-			(void)device_object_out;
-			return STATUS_UNSUCCESSFUL;
+			return STATUS_SUCCESS;
 		});
 
 	state.redirect(mod, "PoRegisterCoalescingCallback",
@@ -4797,6 +5189,13 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 	};
 
 	
+	state.redirect(mod, "SeDeassignSecurity",
+		[](vcpu&, const addr_t security_descriptor) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("SeDeassignSecurity(0x{:X})", security_descriptor);
+			return STATUS_SUCCESS;
+		});
+
 	state.redirect(mod, "SeAssignSecurity",
 		[make_empty_descriptor](vcpu& cpu, const addr_t parent_descriptor,
 			const addr_t explicit_descriptor, emu_object<addr_t> new_descriptor,
@@ -5009,4 +5408,1113 @@ void modules::register_ntoskrnl_misc_ops(win_kernel_state& state, proc_module& m
 				control_code, activity_id.address());
 			return STATUS_SUCCESS;
 		});
+
+	state.redirect(mod, "PsTlsAlloc",
+		[]() -> std::uint32_t
+		{
+			static std::atomic<std::uint32_t> next_slot{ 0 };
+			const auto slot = next_slot.fetch_add(1);
+
+			THREAD_LOG_INFO("PsTlsAlloc() -> {}", slot);
+			return slot;
+		});
+
+	state.redirect(mod, "PsTlsGetValue",
+		[](vcpu&, const std::uint32_t slot) -> std::uint64_t
+		{
+			static std::mutex tls_mutex;
+			static std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> tls;
+			std::scoped_lock lock(tls_mutex);
+
+			const auto it = tls.find({ log_thread_id(), slot });
+			const auto value = it != tls.end() ? it->second : 0;
+
+			THREAD_LOG_INFO("PsTlsGetValue(slot={}) -> 0x{:X}", slot, value);
+			return value;
+		});
+
+	state.redirect(mod, "PsTlsSetValue",
+		[](vcpu&, const std::uint32_t slot, const std::uint64_t value) -> bool
+		{
+			static std::mutex tls_mutex;
+			static std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> tls;
+			std::scoped_lock lock(tls_mutex);
+
+			tls[{ log_thread_id(), slot }] = value;
+
+			THREAD_LOG_INFO("PsTlsSetValue(slot={}, 0x{:X}) -> true", slot, value);
+			return true;
+		});
+
+	state.redirect(mod, "KeInitializeAffinityEx2",
+		[](vcpu& cpu, emu_object<_KAFFINITY_EX> affinity, const std::uint16_t size)
+		{
+			if (!affinity)
+				return;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto at = affinity.address();
+			space.write_mem<std::uint16_t>(at + 0, 0);
+			space.write_mem<std::uint16_t>(at + 2, size ? size : 1);
+			space.write_mem<std::uint32_t>(at + 4, 0);
+			space.write_mem<std::uint64_t>(at + 8, 0);
+
+			THREAD_LOG_INFO("KeInitializeAffinityEx2(0x{:X}, size={})", at, size);
+		});
+
+	state.redirect(mod, "KeQueryActiveProcessorAffinity2",
+		[](vcpu& cpu, emu_object<_KAFFINITY_EX> affinity, const std::uint16_t size)
+		{
+			if (!affinity)
+				return;
+
+			const auto count = cpu.emu()->cpus().size();
+			const auto mask = affinity_mask(count);
+			auto& space = *cpu.curr_addr_space();
+			const auto at = affinity.address();
+			space.write_mem<std::uint16_t>(at + 0, static_cast<std::uint16_t>(count));
+			space.write_mem<std::uint16_t>(at + 2, 1);
+			space.write_mem<std::uint32_t>(at + 4, 0);
+			space.write_mem<std::uint64_t>(at + 8, mask);
+
+			THREAD_LOG_INFO("KeQueryActiveProcessorAffinity2(0x{:X}, size={}) -> {}",
+				at, size, mask);
+		});
+
+	state.redirect(mod, "IoWithinStackLimits",
+		[](vcpu&, const addr_t limit, const std::uint64_t size) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("IoWithinStackLimits(limit=0x{:X}, size={}) -> false", limit, size);
+			return 0;
+		});
+
+	state.redirect(mod, "RtlInitializeRangeList",
+		[](vcpu& cpu, emu_object<_RTL_RANGE_LIST> range_list)
+		{
+			if (!range_list)
+				return;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto at = range_list.address();
+			space.write_mem<std::uint64_t>(at + 0, at);
+			space.write_mem<std::uint64_t>(at + 8, at);
+			space.write_mem<std::uint32_t>(at + 16, 0);
+			space.write_mem<std::uint32_t>(at + 20, 0);
+			space.write_mem<std::uint32_t>(at + 24, 0);
+
+			THREAD_LOG_INFO("RtlInitializeRangeList(0x{:X})", at);
+		});
+
+	state.redirect(mod, "RtlAddRange",
+		[](vcpu&, const addr_t range_list, const std::uint64_t start, const std::uint64_t end,
+			const std::uint8_t attributes, const std::uint32_t flags) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("RtlAddRange(list=0x{:X}, start=0x{:X}, end=0x{:X}, attributes=0x{:X}, "
+				"flags=0x{:X}): accepted, and nothing here walks the range list",
+				range_list, start, end, attributes, flags);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "WmiTraceMessage",
+		[](vcpu&, const std::uint64_t logger, const std::uint32_t flags,
+			const addr_t guid, const std::uint16_t number) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("WmiTraceMessage(logger=0x{:X}, flags=0x{:X}, guid=0x{:X}, "
+				"number={}): no trace session collects messages", logger, flags, guid, number);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "PcwUnregister",
+		[](vcpu&, const addr_t registration)
+		{
+			THREAD_LOG_INFO("PcwUnregister(registration=0x{:X}): nothing here keeps the "
+				"registration", registration);
+		});
+
+	state.redirect(mod, "KeSweepLocalCaches", [](vcpu&)
+	{
+		THREAD_LOG_INFO("KeSweepLocalCaches(): nothing here caches anything");
+	});
+
+	state.redirect(mod, "WheaConfigureErrorSource",
+		[](vcpu&, const std::uint32_t source_type, const addr_t configuration) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("WheaConfigureErrorSource(type={}, config=0x{:X}): no hardware "
+				"error source here", source_type, configuration);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "WheaLogInternalEvent",
+		[](vcpu&, const addr_t error_record, const std::uint32_t flags)
+		{
+			THREAD_LOG_INFO("WheaLogInternalEvent(record=0x{:X}, flags=0x{:X}): no hardware "
+				"error source here", error_record, flags);
+		});
+
+	state.redirect_ntzw(mod, "UpdateWnfStateData",
+		[](vcpu&, const addr_t state_name, const addr_t buffer, const std::uint32_t length,
+			const addr_t type_id, const addr_t scope, const std::uint32_t matching_change_stamp)
+			-> NTSTATUS
+		{
+			THREAD_LOG_INFO("NtUpdateWnfStateData(name=0x{:X}, buffer=0x{:X}/{}, type=0x{:X}, "
+				"scope=0x{:X}, stamp={}): nothing here publishes a state name",
+				state_name, buffer, length, type_id, scope, matching_change_stamp);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "PsGetProcessServerSilo",
+		[](vcpu&, emu_object<_EPROCESS> process) -> addr_t
+		{
+			THREAD_LOG_INFO("PsGetProcessServerSilo(0x{:X}) -> 0 (no silo)", process.address());
+			return 0;
+		});
+
+	state.redirect(mod, "PsAttachSiloToCurrentThread",
+		[](vcpu&, const addr_t silo) -> addr_t
+		{
+			THREAD_LOG_INFO("PsAttachSiloToCurrentThread(0x{:X}) -> 0 (no previous silo)", silo);
+			return 0;
+		});
+
+	state.redirect(mod, "PsDetachSiloFromCurrentThread",
+		[](vcpu&, const addr_t previous_silo)
+		{
+			THREAD_LOG_INFO("PsDetachSiloFromCurrentThread(0x{:X})", previous_silo);
+		});
+
+	state.redirect(mod, "PoRegisterForEffectivePowerModeNotifications",
+		[st](vcpu& cpu, const std::uint32_t version, const addr_t callback,
+			const addr_t context, const std::uint32_t flags,
+			emu_object<addr_t> registration_handle) -> NTSTATUS
+		{
+			const auto handle = st->pool.allocate(0x40, pool_tag("PoEf"), true);
+
+			if (registration_handle)
+				registration_handle.write(handle);
+
+			THREAD_LOG_INFO("PoRegisterForEffectivePowerModeNotifications(version={}, callback=0x{:X}, "
+				"context=0x{:X}, flags=0x{:X}) -> handle=0x{:X}: no power mode changes "
+				"happen here", version, callback, context, flags, handle);
+			(void)cpu;
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoReportRootDevice",
+		[](vcpu&, const addr_t device_object) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoReportRootDevice(device=0x{:X}): no root bus here", device_object);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "KseQueryDeviceFlags",
+		[](vcpu&, const addr_t device_id, const addr_t instance_id,
+			const addr_t property_key, emu_object<std::uint32_t> flags) -> NTSTATUS
+		{
+			if (flags)
+				flags.write(0);
+
+			THREAD_LOG_INFO("KseQueryDeviceFlags(device=0x{:X}, instance=0x{:X}, key=0x{:X}) -> 0",
+				device_id, instance_id, property_key);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "PoCreatePowerRequest",
+		[st](vcpu&, emu_object<addr_t> power_request, const addr_t device_object,
+			const addr_t context) -> NTSTATUS
+		{
+			const auto handle = st->pool.allocate(0x40, pool_tag("PoRq"), true);
+
+			if (power_request)
+				power_request.write(handle);
+
+			THREAD_LOG_INFO("PoCreatePowerRequest(device=0x{:X}, context=0x{:X}) -> 0x{:X}: no power "
+				"manager here", device_object, context, handle);
+			return handle ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+		});
+
+	state.redirect(mod, "KeQueryNodeMaximumProcessorCount",
+		[](vcpu& cpu, const std::uint16_t node) -> std::uint32_t
+		{
+			const auto count = static_cast<std::uint32_t>(cpu.emu()->cpus().size());
+			THREAD_LOG_INFO("KeQueryNodeMaximumProcessorCount(node={}) -> {}", node, count);
+			return count;
+		});
+
+	state.redirect(mod, "KeQueryNodeActiveAffinity2",
+		[](vcpu&, const std::uint16_t node, const addr_t affinity, const std::uint16_t group_count,
+			const addr_t count_out) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("KeQueryNodeActiveAffinity2(node={}, affinity=0x{:X}, groups={}, "
+				"count=0x{:X}): nothing here reports NUMA nodes", node, affinity,
+				group_count, count_out);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "VfIsVerificationEnabled",
+		[](vcpu&, const std::uint32_t level, const std::uint32_t flags) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("VfIsVerificationEnabled(level={}, flags=0x{:X}) -> false",
+				level, flags);
+			return 0;
+		});
+
+	state.redirect(mod, "VslGetSecurePciEnabled", [](vcpu&) -> std::uint8_t
+	{
+		THREAD_LOG_INFO("VslGetSecurePciEnabled() -> false");
+		return 0;
+	});
+
+	state.redirect(mod, "KeQueryMaximumGroupCount", [](vcpu&) -> std::uint16_t
+	{
+		THREAD_LOG_INFO("KeQueryMaximumGroupCount() -> 1");
+		return 1;
+	});
+
+	state.redirect(mod, "KeRegisterBugCheckCallback",
+		[](vcpu&, const addr_t callback_record) -> bool
+		{
+			THREAD_LOG_INFO("KeRegisterBugCheckCallback(record=0x{:X}) -> true: no bug check "
+				"happens here", callback_record);
+			return true;
+		});
+
+	state.redirect(mod, "SeLockSubjectContext",
+		[](vcpu&, const addr_t context)
+		{
+			THREAD_LOG_INFO("SeLockSubjectContext(0x{:X})", context);
+		});
+
+	state.redirect(mod, "SeUnlockSubjectContext",
+		[](vcpu&, const addr_t context)
+		{
+			THREAD_LOG_INFO("SeUnlockSubjectContext(0x{:X})", context);
+		});
+
+	state.redirect(mod, "SeCaptureSubjectContextEx",
+		[](vcpu&, const addr_t thread, const addr_t process,
+			emu_object<_SECURITY_SUBJECT_CONTEXT> context)
+		{
+			if (context)
+				context.write(_SECURITY_SUBJECT_CONTEXT{});
+
+			THREAD_LOG_INFO("SeCaptureSubjectContextEx(thread=0x{:X}, process=0x{:X}, "
+				"context=0x{:X}) -> empty context", thread, process, context.address());
+		});
+
+	state.redirect(mod, "ext_ms_win_ntos_tm_l1_1_0_TmThawTransactions",
+		[](vcpu&) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("TmThawTransactions() -> 0: no transaction manager here");
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoGetRelatedDeviceObject",
+		[](vcpu& cpu, const addr_t file_object) -> addr_t
+		{
+			if (!file_object)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto device = space.read_mem<addr_t>(file_object
+				+ offsetof(_FILE_OBJECT, DeviceObject));
+
+			THREAD_LOG_INFO("IoGetRelatedDeviceObject(file=0x{:X}) -> 0x{:X}",
+				file_object, device);
+			return device;
+		});
+
+	state.redirect(mod, "IoInitializeTimer",
+		[](vcpu&, const addr_t device_object, const addr_t timer_routine,
+			const addr_t timer_context) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoInitializeTimer(device=0x{:X}, routine=0x{:X}, context=0x{:X}): "
+				"nothing here walks a timer list", device_object, timer_routine, timer_context);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoStartTimer",
+		[](vcpu&, const addr_t device_object)
+		{
+			THREAD_LOG_INFO("IoStartTimer(device=0x{:X}): nothing here walks a timer list",
+				device_object);
+		});
+
+	state.redirect(mod, "IoSetStartIoAttributes",
+		[](vcpu&, const addr_t device_object, const std::uint8_t deferred,
+			const std::uint8_t non_cancelable)
+		{
+			THREAD_LOG_INFO("IoSetStartIoAttributes(device=0x{:X}, deferred={}, non_cancelable={})",
+				device_object, deferred, non_cancelable);
+		});
+
+	state.redirect(mod, "IoAcquireCancelSpinLock",
+		[](vcpu&, emu_object<std::uint8_t> old_irql)
+		{
+			if (old_irql)
+				old_irql.write(0);
+
+			THREAD_LOG_INFO("IoAcquireCancelSpinLock(0x{:X}) -> old irql 0", old_irql.address());
+		});
+
+	state.redirect(mod, "IoReleaseCancelSpinLock",
+		[](vcpu&, const std::uint8_t new_irql)
+		{
+			THREAD_LOG_INFO("IoReleaseCancelSpinLock(irql={})", new_irql);
+		});
+
+	state.redirect(mod, "IoCreateController",
+		[st](vcpu&, const std::uint32_t device_extension_size) -> addr_t
+		{
+			const auto size = std::max<std::uint32_t>(device_extension_size + 0x40, 0x40);
+			const auto addr = st->pool.allocate(size, pool_tag("Ctlr"), true);
+
+			THREAD_LOG_INFO("IoCreateController(extension={}) -> 0x{:X}: no controller here",
+				device_extension_size, addr);
+			return addr;
+		});
+
+	state.redirect(mod, "IoCreateSymbolicLink2",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> symbolic_link_name,
+			const addr_t parameters) -> NTSTATUS
+		{
+			if (!symbolic_link_name || !parameters)
+				return STATUS_INVALID_PARAMETER;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto flags = space.read_mem<std::uint32_t>(parameters);
+
+			if (flags & ~1u)
+				return STATUS_INVALID_PARAMETER;
+
+			const emu_object<_UNICODE_STRING> device_name(space, parameters + 8);
+			const auto link = narrow_wstring(win::read_unicode_string(symbolic_link_name));
+			const auto target = narrow_wstring(win::read_unicode_string(device_name));
+
+			st->register_device_link(link, target);
+
+			THREAD_LOG_INFO("IoCreateSymbolicLink2('{}' -> '{}', flags=0x{:X})",
+				link, target, flags);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoGetBootDiskInformationLite",
+		[](vcpu&, const addr_t information, const std::uint32_t length) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoGetBootDiskInformationLite(0x{:X}/{}) -> no boot disk here",
+				information, length);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "FsRtlAreVolumeStartupApplicationsComplete",
+		[](vcpu&) -> bool
+		{
+			THREAD_LOG_INFO("FsRtlAreVolumeStartupApplicationsComplete() -> true");
+			return true;
+		});
+
+	state.redirect(mod, "CmGetCallbackVersion",
+		[](vcpu&, emu_object<std::uint32_t> major, emu_object<std::uint32_t> minor)
+		{
+			if (major)
+				major.write(1);
+
+			if (minor)
+				minor.write(1);
+
+			THREAD_LOG_INFO("CmGetCallbackVersion() -> 1.1");
+		});
+
+	state.redirect(mod, "ExUnregisterExtension",
+		[](vcpu&, const addr_t extension)
+		{
+			THREAD_LOG_INFO("ExUnregisterExtension(0x{:X})", extension);
+		});
+
+	state.redirect(mod, "ExCancelTimer",
+		[](vcpu&, const addr_t timer, const addr_t wait_block) -> bool
+		{
+			THREAD_LOG_INFO("ExCancelTimer(timer=0x{:X}, wait=0x{:X}): nothing here walks a "
+				"timer list", timer, wait_block);
+			return false;
+		});
+
+	state.redirect(mod, "KeAddTriageDumpDataBlock",
+		[](vcpu&, const addr_t array, const addr_t address, const std::uint32_t length)
+			-> NTSTATUS
+		{
+			THREAD_LOG_INFO("KeAddTriageDumpDataBlock(array=0x{:X}, address=0x{:X}/{})",
+				array, address, length);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "PoDeletePowerRequest",
+		[st](vcpu&, const addr_t power_request)
+		{
+			THREAD_LOG_INFO("PoDeletePowerRequest(0x{:X})", power_request);
+			st->pool.free(power_request);
+		});
+
+	state.redirect(mod, "PoEnergyEstimationEnabled", [](vcpu&) -> std::uint8_t
+	{
+		THREAD_LOG_INFO("PoEnergyEstimationEnabled() -> false");
+		return 0;
+	});
+
+	state.redirect(mod, "MmIsDriverSuspectForVerifier",
+		[](vcpu&, const addr_t driver) -> bool
+		{
+			THREAD_LOG_INFO("MmIsDriverSuspectForVerifier(0x{:X}) -> false", driver);
+			return false;
+		});
+
+	state.redirect(mod, "MmProtectDriverSection",
+		[](vcpu&, const addr_t driver_section, const std::uint32_t protection,
+			const std::uint32_t flags) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("MmProtectDriverSection(section=0x{:X}, prot=0x{:X}, flags=0x{:X}): "
+				"accepted", driver_section, protection, flags);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "MmGetPhysicalMemoryRangesEx",
+		[](vcpu&, const std::uint32_t flags) -> addr_t
+		{
+			THREAD_LOG_INFO("MmGetPhysicalMemoryRangesEx(flags=0x{:X}) -> no range list", flags);
+			return 0;
+		});
+
+	state.redirect(mod, "MmCreateMdl",
+		[st](vcpu& cpu, const addr_t old_mdl, const addr_t base_address,
+			const std::uint64_t length) -> addr_t
+		{
+			if (!base_address || !length)
+				return 0;
+
+			const auto pages = mdl_page_count(base_address, length);
+			const auto bytes = sizeof(mdl_t) + pages * sizeof(addr_t);
+			const auto list = st->pool.allocate(bytes, pool_tag("Mdl "), true);
+
+			if (!list)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			mdl_t m{};
+			m.size = static_cast<std::int16_t>(bytes);
+			m.start_va = mdl_page_base(base_address);
+			m.byte_count = static_cast<std::uint32_t>(length);
+			m.byte_offset = static_cast<std::uint32_t>(mdl_page_offset(base_address));
+
+			space.write_mem(list, m);
+
+			for (std::size_t i = 0; i < pages; ++i)
+			{
+				const auto va = mdl_page_base(base_address) + i * mdl_page_size;
+				const auto pa = space.mmu_->virt_to_phys(space, va);
+
+				space.write_mem<addr_t>(list + sizeof(mdl_t) + i * sizeof(addr_t),
+					pa.value_or(0) / mdl_page_size);
+			}
+
+			THREAD_LOG_INFO("MmCreateMdl(old=0x{:X}, base=0x{:X}, {} bytes) -> 0x{:X} ({} page(s))",
+				old_mdl, base_address, length, list, pages);
+			return list;
+		});
+
+	state.redirect(mod, "SeConvertStringSidToSid",
+		[st](vcpu& cpu, const addr_t string_sid, emu_object<addr_t> sid_out) -> bool
+		{
+			if (!string_sid || !sid_out)
+				return false;
+
+			auto& space = *cpu.curr_addr_space();
+			std::u16string text;
+
+			
+			if (space.read_mem<char16_t>(string_sid) == u'S')
+			{
+				text = guest::read_wstring(space, string_sid);
+			}
+			else
+			{
+				_UNICODE_STRING raw{};
+				space.read_mem(string_sid, &raw, sizeof(raw));
+				if (raw.Length && raw.Buffer)
+				{
+					text.resize(raw.Length / sizeof(char16_t));
+					space.read_mem(guest_va(raw.Buffer), text.data(), raw.Length);
+				}
+			}
+
+			const auto ascii = narrow_wstring(text);
+			const auto head = ascii.find("S-");
+
+			if (head == std::string::npos)
+			{
+				THREAD_LOG_WARN("SeConvertStringSidToSid('{}'): not a SID", ascii);
+				return false;
+			}
+
+			std::vector<std::uint32_t> parts;
+			std::string rest = ascii.substr(head + 2);
+			std::size_t at = 0;
+
+			while (at <= rest.size())
+			{
+				const auto dash = rest.find('-', at);
+				const auto token = rest.substr(at, dash == std::string::npos
+					? std::string::npos : dash - at);
+				if (token.empty())
+					break;
+
+				std::uint64_t value = 0;
+				try { value = std::stoull(token); } catch (...) { return false; }
+				parts.push_back(static_cast<std::uint32_t>(value));
+
+				if (dash == std::string::npos)
+					break;
+				at = dash + 1;
+			}
+
+			if (parts.size() < 2)
+				return false;
+
+			const auto revision = parts[0] & 0xFF;
+			const std::uint64_t authority = parts[1];
+			const auto count = static_cast<std::uint8_t>(parts.size() - 2);
+			const auto bytes = 8 + 4 * count;
+			const auto sid = st->pool.allocate(bytes, pool_tag("Sid "), true);
+
+			if (!sid)
+				return false;
+
+			std::vector<std::uint8_t> data(bytes, 0);
+			data[0] = static_cast<std::uint8_t>(revision);
+			data[1] = count;
+			data[2] = static_cast<std::uint8_t>((authority >> 40) & 0xFF);
+			data[3] = static_cast<std::uint8_t>((authority >> 32) & 0xFF);
+			data[4] = static_cast<std::uint8_t>((authority >> 24) & 0xFF);
+			data[5] = static_cast<std::uint8_t>((authority >> 16) & 0xFF);
+			data[6] = static_cast<std::uint8_t>((authority >> 8) & 0xFF);
+			data[7] = static_cast<std::uint8_t>(authority & 0xFF);
+
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				const auto value = parts[i + 2];
+				for (std::size_t b = 0; b < 4; ++b)
+					data[8 + i * 4 + b] = static_cast<std::uint8_t>((value >> (b * 8)) & 0xFF);
+			}
+
+			space.write_mem(sid, data.data(), data.size());
+			sid_out.write(sid);
+
+			THREAD_LOG_INFO("SeConvertStringSidToSid('{}') -> 0x{:X} ({} byte(s))",
+				ascii, sid, bytes);
+			return true;
+		});
+
+	state.redirect_ntzw(mod, "AlpcSetInformation",
+		[](vcpu&, const std::uint64_t port_handle, const std::uint32_t class_,
+			const addr_t buffer, const std::uint32_t length) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("NtAlpcSetInformation(handle=0x{:X}, class={}, buffer=0x{:X}/{})",
+				port_handle, class_, buffer, length);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "SeRegisterLogonSessionTerminatedRoutineEx",
+		[](vcpu&, const addr_t routine, const addr_t flags) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("SeRegisterLogonSessionTerminatedRoutineEx(0x{:X}, 0x{:X})",
+				routine, flags);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "SeUnregisterLogonSessionTerminatedRoutineEx",
+		[](vcpu&, const addr_t routine) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("SeUnregisterLogonSessionTerminatedRoutineEx(0x{:X})", routine);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "SeReportSecurityEventWithSubCategory",
+		[](vcpu&, const addr_t a0, const addr_t a1, const addr_t a2,
+			const addr_t a3, const addr_t a4, const addr_t a5) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("SeReportSecurityEventWithSubCategory({}, 0x{:X}, 0x{:X}, 0x{:X}, "
+				"0x{:X}, 0x{:X}): nothing here keeps an audit log",
+				a0, a1, a2, a3, a4, a5);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "EmProviderRegister",
+		[](vcpu&, const addr_t provider, const addr_t callback, const std::uint8_t add)
+			-> NTSTATUS
+		{
+			THREAD_LOG_INFO("EmProviderRegister(provider=0x{:X}, callback=0x{:X}, add={})",
+				provider, callback, add);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "HalGetInterruptTargetInformation",
+		[](vcpu&, const std::uint32_t flags, const std::uint32_t a1,
+			const addr_t out, const std::uint32_t size) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("HalGetInterruptTargetInformation(flags=0x{:X}, a1=0x{:X}, "
+				"out=0x{:X}/{}) -> nothing here", flags, a1, out, size);
+			return STATUS_NOT_SUPPORTED;
+		});
+
+	state.redirect(mod, "xHalQuerySystemInformation",
+		[](vcpu&, const std::uint32_t class_, const std::uint32_t length,
+			const addr_t buffer, const addr_t return_length) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("xHalQuerySystemInformation(class={}, buffer=0x{:X}/{}, return=0x{:X}): "
+				"no HAL data here", class_, buffer, length, return_length);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "EtwEventEnabled",
+		[](vcpu&, const addr_t registration, const addr_t event_descriptor) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("EtwEventEnabled(reg=0x{:X}, descriptor=0x{:X}) -> false: nothing "
+				"here collects trace events", registration, event_descriptor);
+			return 0;
+		});
+
+	state.redirect(mod, "CcRegisterExternalCache",
+		[](vcpu&, const addr_t external_cache, const addr_t lazy_writer,
+			const addr_t a2) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("CcRegisterExternalCache(cache=0x{:X}, lazy_writer=0x{:X}, "
+				"0x{:X})", external_cache, lazy_writer, a2);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "CcRegisterExternalCacheEx",
+		[](vcpu&, const addr_t external_cache, const addr_t lazy_writer,
+			const addr_t a2, const addr_t a3) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("CcRegisterExternalCacheEx(cache=0x{:X}, lazy_writer=0x{:X}, "
+				"0x{:X}, 0x{:X})", external_cache, lazy_writer, a2, a3);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlIsFeatureEnabledForEnterprise",
+		[](vcpu&, const std::uint32_t feature_id) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("RtlIsFeatureEnabledForEnterprise({}) -> false", feature_id);
+			return 0;
+		});
+
+	state.redirect(mod, "EtwEnableTrace",
+		[](vcpu&, const addr_t trace_handle, const std::uint8_t enable,
+			const std::uint32_t a2, const std::uint32_t a3,
+			const std::uint32_t a4, const std::uint32_t a5) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("EtwEnableTrace(handle=0x{:X}, enable={}, 0x{:X}, 0x{:X}, 0x{:X}, "
+				"0x{:X}): nothing here collects trace events",
+				trace_handle, enable, a2, a3, a4, a5);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlIsApiSetImplemented",
+		[](vcpu& cpu, const addr_t api_set_name) -> bool
+		{
+			const auto name = api_set_name
+				? guest::read_string(*cpu.curr_addr_space(), api_set_name)
+				: std::string{};
+			const bool implemented = name.starts_with("api-ms-") || name.starts_with("ext-ms-")
+				|| name.starts_with("onecore");
+
+			THREAD_LOG_INFO("RtlIsApiSetImplemented('{}') -> {}", name, implemented);
+			return implemented;
+		});
+
+	state.redirect(mod, "RtlAbsoluteToSelfRelativeSD",
+		[](vcpu& cpu, const addr_t absolute, const addr_t self_relative,
+			emu_object<std::uint32_t> length) -> NTSTATUS
+		{
+			constexpr std::uint32_t self_relative_size = 0x40;
+
+			if (!absolute || !length)
+				return STATUS_INVALID_PARAMETER;
+
+			const auto room = length.read();
+			auto& space = *cpu.curr_addr_space();
+
+			length.write(self_relative_size);
+
+			if (!self_relative || room < self_relative_size)
+			{
+				THREAD_LOG_INFO("RtlAbsoluteToSelfRelativeSD(0x{:X}, 0x{:X}/{}) -> buffer too small, "
+					"needs {}", absolute, self_relative, room, self_relative_size);
+				return 0xC0000023;
+			}
+
+			std::vector<std::uint8_t> out(self_relative_size, 0);
+			out[0] = 1;
+			out[2] = 0;
+			out[3] = 0x80;
+			out[4] = 0x00;
+			out[5] = 0x01;
+			space.write_mem(self_relative, out.data(), out.size());
+
+			THREAD_LOG_INFO("RtlAbsoluteToSelfRelativeSD(0x{:X}, 0x{:X}/{}) -> empty self-relative "
+				"descriptor", absolute, self_relative, room);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "IoAllocateIrp",
+		[st](vcpu& cpu, const std::int8_t stack_size, const std::uint8_t charge_quota)
+			-> addr_t
+		{
+			auto count = static_cast<int>(stack_size);
+			if (count < 1)
+				count = 1;
+			if (count > 32)
+				count = 32;
+
+			const auto bytes = sizeof(_IRP) + count * sizeof(_IO_STACK_LOCATION);
+			const auto irp = st->pool.allocate(bytes, irp_pool_tag, true);
+
+			if (!irp)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto ptr = [](const addr_t a)
+			{
+				return reinterpret_cast<void*>(static_cast<std::uintptr_t>(a));
+			};
+
+			_IRP body{};
+			body.Type = io_type_irp;
+			body.Size = static_cast<unsigned short>(bytes);
+			body.StackCount = static_cast<char>(count);
+			body.CurrentLocation = static_cast<char>(count);
+			body.RequestorMode = static_cast<char>(KernelMode);
+			body.Tail.Overlay.CurrentStackLocation = reinterpret_cast<_IO_STACK_LOCATION*>(
+				ptr(irp + sizeof(_IRP) + (count - 1) * sizeof(_IO_STACK_LOCATION)));
+
+			space.write_mem(irp, &body, sizeof(body));
+
+			THREAD_LOG_INFO("IoAllocateIrp(stack_size={}, charge_quota={}) -> 0x{:X} ({} byte(s))",
+				stack_size, charge_quota, irp, bytes);
+			return irp;
+		});
+
+	state.redirect(mod, "IoAllocateIrpEx",
+		[st](vcpu& cpu, const addr_t device_object, const std::int8_t stack_size,
+			const std::uint8_t charge_quota) -> addr_t
+		{
+			auto count = static_cast<int>(stack_size);
+			if (count < 1)
+				count = 1;
+			if (count > 32)
+				count = 32;
+
+			const auto bytes = sizeof(_IRP) + count * sizeof(_IO_STACK_LOCATION);
+			const auto irp = st->pool.allocate(bytes, irp_pool_tag, true);
+
+			if (!irp)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto ptr = [](const addr_t a)
+			{
+				return reinterpret_cast<void*>(static_cast<std::uintptr_t>(a));
+			};
+
+			_IRP body{};
+			body.Type = io_type_irp;
+			body.Size = static_cast<unsigned short>(bytes);
+			body.StackCount = static_cast<char>(count);
+			body.CurrentLocation = static_cast<char>(count);
+			body.RequestorMode = static_cast<char>(KernelMode);
+			body.Tail.Overlay.CurrentStackLocation = reinterpret_cast<_IO_STACK_LOCATION*>(
+				ptr(irp + sizeof(_IRP) + (count - 1) * sizeof(_IO_STACK_LOCATION)));
+
+			space.write_mem(irp, &body, sizeof(body));
+
+			THREAD_LOG_INFO("IoAllocateIrpEx(device=0x{:X}, stack_size={}, charge_quota={}) -> "
+				"0x{:X} ({} byte(s))", device_object, stack_size, charge_quota, irp, bytes);
+			return irp;
+		});
+
+	state.redirect(mod, "RtlUpcaseUnicodeToOemN",
+		[](vcpu& cpu, const addr_t destination, const std::uint32_t dest_size,
+			emu_object<std::uint32_t> dest_length, const addr_t source,
+			const std::uint32_t source_length) -> NTSTATUS
+		{
+			if (!destination || !source)
+				return STATUS_INVALID_PARAMETER;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto bytes = std::min<std::uint32_t>(source_length, 0x10000u);
+			std::vector<char16_t> wide(bytes / 2, 0);
+
+			if (!wide.empty())
+				space.read_mem(source, wide.data(), wide.size() * sizeof(char16_t));
+
+			std::string oem;
+			oem.reserve(wide.size());
+
+			for (const auto ch : wide)
+			{
+				if (ch >= 0x80)
+				{
+					oem.push_back('?');
+					continue;
+				}
+
+				auto c = static_cast<char>(ch);
+				if (c >= 'a' && c <= 'z')
+					c = static_cast<char>(c - 'a' + 'A');
+				oem.push_back(c);
+			}
+
+			const auto written = std::min<std::size_t>(oem.size(), dest_size);
+
+			if (written)
+				space.write_mem(destination, oem.data(), written);
+
+			if (written < dest_size)
+			{
+				const char terminator = 0;
+				space.write_mem(destination + written, &terminator, 1);
+			}
+
+			if (dest_length)
+				dest_length.write(static_cast<std::uint32_t>(written));
+
+			THREAD_LOG_INFO("RtlUpcaseUnicodeToOemN(src=0x{:X}/{}, dst=0x{:X}/{}) -> '{}'",
+				source, source_length, destination, dest_size, oem);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "SeAccessCheck",
+		[](vcpu& cpu, const addr_t security_descriptor, const addr_t subject_context,
+			const std::uint8_t subject_context_locked, const std::uint32_t desired_access,
+			const std::uint32_t previously_granted, const addr_t privileges,
+			const addr_t generic_mapping, const std::uint8_t access_mode,
+			emu_object<std::uint32_t> granted_access,
+			emu_object<std::int32_t> access_status) -> std::uint8_t
+		{
+			(void)cpu; (void)subject_context; (void)subject_context_locked;
+			(void)previously_granted; (void)privileges; (void)generic_mapping;
+			(void)access_mode;
+
+			if (granted_access)
+				granted_access.write(desired_access);
+
+			if (access_status)
+				access_status.write(0);
+
+			THREAD_LOG_INFO("SeAccessCheck(sd=0x{:X}, desired=0x{:X}) -> granted: there is no ACL "
+				"here", security_descriptor, desired_access);
+			return 1;
+		});
+
+	state.redirect(mod, "IoBuildDeviceIoControlRequest",
+		[st](vcpu& cpu, const std::uint32_t control_code, const addr_t device_object,
+			const addr_t input_buffer, const std::uint32_t input_length,
+			const addr_t output_buffer, const std::uint32_t output_length,
+			const std::uint8_t internal_device_io_control,
+			const addr_t event, const addr_t io_status_block) -> addr_t
+		{
+			constexpr int count = 2;
+			const auto bytes = sizeof(_IRP) + count * sizeof(_IO_STACK_LOCATION);
+			const auto irp = st->pool.allocate(bytes, irp_pool_tag, true);
+
+			if (!irp)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto ptr = [](const addr_t a)
+			{
+				return reinterpret_cast<void*>(static_cast<std::uintptr_t>(a));
+			};
+
+			const auto stack_addr = irp + sizeof(_IRP);
+
+			_IRP body{};
+			body.Type = io_type_irp;
+			body.Size = static_cast<unsigned short>(bytes);
+			body.StackCount = static_cast<char>(count);
+			body.CurrentLocation = 1;
+			body.RequestorMode = static_cast<char>(KernelMode);
+			body.AssociatedIrp.SystemBuffer = ptr(input_buffer ? input_buffer : output_buffer);
+			body.UserBuffer = ptr(output_buffer);
+			body.UserIosb = reinterpret_cast<_IO_STATUS_BLOCK*>(ptr(io_status_block));
+			body.UserEvent = reinterpret_cast<_KEVENT*>(ptr(event));
+			body.Tail.Overlay.CurrentStackLocation =
+				reinterpret_cast<_IO_STACK_LOCATION*>(ptr(stack_addr + sizeof(_IO_STACK_LOCATION)));
+
+			_IO_STACK_LOCATION stack{};
+			stack.MajorFunction = internal_device_io_control
+				? static_cast<std::uint8_t>(0x0F) : static_cast<std::uint8_t>(irp_mj_device_control);
+			stack.DeviceObject = reinterpret_cast<_DEVICE_OBJECT*>(ptr(device_object));
+			stack.Parameters.DeviceIoControl.IoControlCode = control_code;
+			stack.Parameters.DeviceIoControl.InputBufferLength = static_cast<std::uint32_t>(input_length);
+			stack.Parameters.DeviceIoControl.OutputBufferLength = static_cast<std::uint32_t>(output_length);
+
+			emu_object<_IRP>(space, irp).write(body);
+			emu_object<_IO_STACK_LOCATION>(space, stack_addr).write(stack);
+
+			THREAD_LOG_INFO("IoBuildDeviceIoControlRequest(code=0x{:X}, device=0x{:X}, in=0x{:X}/{}, "
+				"out=0x{:X}/{}, internal={}) -> 0x{:X}", control_code, device_object,
+				input_buffer, input_length, output_buffer, output_length,
+				internal_device_io_control, irp);
+			return irp;
+		});
+
+	state.redirect(mod, "IofCallDriver",
+		[](vcpu&, const addr_t device_object, const addr_t irp) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IofCallDriver(device=0x{:X}, irp=0x{:X}): no driver stack here, "
+				"the request completes here", device_object, irp);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlUpcaseUnicodeChar",
+		[](vcpu&, char16_t ch) -> char16_t
+		{
+			const auto lower = static_cast<std::uint32_t>(ch);
+
+			if (ch >= u'a' && ch <= u'z')
+				ch = static_cast<char16_t>(ch - u'a' + u'A');
+			else if (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7)
+				ch = static_cast<char16_t>(ch - 0x20);
+
+			THREAD_LOG_INFO("RtlUpcaseUnicodeChar(0x{:X}) -> 0x{:X}",
+				lower, static_cast<std::uint32_t>(ch));
+			return ch;
+		});
+
+	state.redirect(mod, "RtlGetNtProductType",
+		[](vcpu& cpu, emu_object<std::uint32_t> product_type) -> bool
+		{
+			if (product_type)
+				product_type.write(static_cast<std::uint32_t>(NtProductWinNt));
+
+			THREAD_LOG_INFO("RtlGetNtProductType() -> NtProductWinNt");
+			return true;
+		});
+
+	state.redirect(mod, "PfFileInfoNotify",
+		[](vcpu&, const addr_t file_info, const addr_t context) -> std::uint8_t
+		{
+			THREAD_LOG_INFO("PfFileInfoNotify(0x{:X}, 0x{:X}): the prefetcher is not emulated",
+				file_info, context);
+			return 0;
+		});
+
+	state.redirect(mod, "IoGetIommuInterfaceEx",
+		[](vcpu&, const std::uint32_t version, const std::uint32_t flags,
+			const addr_t interface_info) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("IoGetIommuInterfaceEx(version={}, flags=0x{:X}, 0x{:X}): "
+				"no IOMMU here", version, flags, interface_info);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlUpcaseUnicodeString",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> destination,
+			emu_object<_UNICODE_STRING> source, const std::uint8_t allocate) -> NTSTATUS
+		{
+			if (!destination || !source)
+				return STATUS_INVALID_PARAMETER;
+
+			auto& space = *cpu.curr_addr_space();
+			auto wide = win::read_unicode_string(source);
+
+			for (auto& ch : wide)
+			{
+				if (ch >= u'a' && ch <= u'z')
+					ch = static_cast<char16_t>(ch - u'a' + u'A');
+				else if (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7)
+					ch = static_cast<char16_t>(ch - 0x20);
+			}
+
+			if (destination.address() == source.address())
+			{
+				auto desc = destination.read();
+				const auto bytes = std::min<std::size_t>(wide.size() * 2, desc.MaximumLength);
+
+				if (bytes && desc.Buffer)
+					space.write_mem(reinterpret_cast<addr_t>(desc.Buffer), wide.data(), bytes);
+
+				THREAD_LOG_INFO("RtlUpcaseUnicodeString(0x{:X}): in-place upcase of {} char(s)",
+					destination.address(), bytes / 2);
+				return STATUS_SUCCESS;
+			}
+
+			if (allocate)
+			{
+				const auto bytes = (wide.size() + 1) * sizeof(char16_t);
+				const auto buffer = st->pool.allocate(bytes, pool_tag("USup"), true);
+
+				if (!buffer)
+					return STATUS_INSUFFICIENT_RESOURCES;
+
+				space.write_mem(buffer, wide.data(), wide.size() * sizeof(char16_t));
+				const char16_t nul = 0;
+				space.write_mem(buffer + wide.size() * sizeof(char16_t), &nul, sizeof(nul));
+
+				_UNICODE_STRING desc{};
+				desc.Length = static_cast<std::uint16_t>(wide.size() * sizeof(char16_t));
+				desc.MaximumLength = static_cast<std::uint16_t>(bytes);
+				desc.Buffer = guest_ptr<char16_t>(buffer);
+				destination.write(desc);
+			}
+			else
+			{
+				auto desc = destination.read();
+				const auto bytes = std::min<std::size_t>(wide.size() * 2, desc.MaximumLength);
+
+				if (bytes && desc.Buffer)
+					space.write_mem(reinterpret_cast<addr_t>(desc.Buffer), wide.data(), bytes);
+
+				desc.Length = static_cast<std::uint16_t>(bytes);
+				destination.write(desc);
+			}
+
+			THREAD_LOG_INFO("RtlUpcaseUnicodeString(dst=0x{:X}, src=0x{:X}, allocate={}) -> {} char(s)",
+				destination.address(), source.address(), allocate, wide.size());
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "ExQueryDepthSList",
+		[](vcpu&, const addr_t head) -> std::uint16_t
+		{
+			THREAD_LOG_INFO("ExQueryDepthSList(0x{:X}) -> 0: the list is empty", head);
+			return 0;
+		});
+
+	state.redirect(mod, "PsGetProcessCreateTimeQuadPart",
+		[](vcpu&, const addr_t process) -> std::int64_t
+		{
+			THREAD_LOG_INFO("PsGetProcessCreateTimeQuadPart(0x{:X}) -> 0", process);
+			return 0;
+		});
+
+	state.redirect(mod, "ZwDeleteFile",
+		[](vcpu& cpu, emu_object<_OBJECT_ATTRIBUTES> object_attributes) -> NTSTATUS
+		{
+			std::string path;
+
+			if (object_attributes)
+			{
+				auto& space = *cpu.curr_addr_space();
+				const auto name = static_cast<addr_t>(reinterpret_cast<std::uintptr_t>(
+					object_attributes.field(&_OBJECT_ATTRIBUTES::ObjectName).read()));
+
+				if (name)
+					path = narrow_wstring(win::read_unicode_string(
+						emu_object<_UNICODE_STRING>(space, name)));
+			}
+
+			THREAD_LOG_INFO("ZwDeleteFile('{}'): nothing is deleted here", path);
+			return STATUS_SUCCESS;
+		});
+
 }

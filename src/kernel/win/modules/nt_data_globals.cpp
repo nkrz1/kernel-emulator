@@ -408,5 +408,69 @@ void modules::init_ntoskrnl_globals(win_kernel_state& state, proc_module& mod)
 			LOG_WARN("{} has no HalpAcpiGetTable symbol, so HalDispatchTable+0xA8 stays empty",
 				mod.name);
 		}
+
+		
+		
+		
+		auto& emu = state.emu();
+		const auto default_page = space.alloc(0x1000, prot_rw | prot_exec | prot_supervisor);
+
+		if (default_page)
+		{
+			const std::vector<std::uint8_t> ret_bytes(0x1000, 0xC3);
+			space.write_mem(default_page, ret_bytes.data(), ret_bytes.size());
+
+			emu.hook_code(default_page, default_page + 0xfff,
+				[](vcpu& cpu, const addr_t, std::size_t)
+				{
+					const auto conv = cpu.emu()->call_conv();
+
+					if (conv)
+						conv->ret(cpu, std::uint64_t{ 0 });
+
+					cpu.set_pc(cpu.emu()->arch()->ret_addr(cpu));
+				});
+
+			const auto pm_table = space.alloc(0x100, prot_rw | prot_supervisor);
+
+			if (pm_table)
+			{
+				for (std::size_t off = 0; off < 0x100; off += sizeof(addr_t))
+					space.write_mem<addr_t>(pm_table + off, default_page);
+
+				if (const auto get_table = mod.find_symbol("HalpAcpiGetTable"))
+					space.write_mem<addr_t>(pm_table + 0x58, *get_table);
+
+				const auto register_page = space.alloc(0x1000,
+					prot_rw | prot_exec | prot_supervisor);
+
+				if (register_page)
+				{
+					space.write_mem(register_page, ret_bytes.data(), ret_bytes.size());
+
+					emu.hook_code(register_page, register_page + 0xfff,
+						[&space, pm_table](vcpu& cpu, const addr_t, std::size_t)
+						{
+							const auto conv = cpu.emu()->call_conv();
+
+							if (conv)
+							{
+								const auto out = conv->arg<addr_t>(cpu, 1);
+
+								if (out)
+									space.write_mem<addr_t>(out, pm_table);
+
+								conv->ret(cpu, std::uint64_t{ 0 });
+							}
+
+							cpu.set_pc(cpu.emu()->arch()->ret_addr(cpu));
+						});
+
+					space.write_mem<addr_t>(*table + 0x68, register_page);
+					LOG_INFO("HalDispatchTable+0x68 -> 0x{:X} (ACPI registration, table 0x{:X})",
+						register_page, pm_table);
+				}
+			}
+		}
 	}
 }

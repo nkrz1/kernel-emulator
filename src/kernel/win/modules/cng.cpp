@@ -28,6 +28,7 @@ struct hash_host final : win_object
 {
 	EVP_MD_CTX* ctx = nullptr;
 	const EVP_MD* digest = nullptr;
+	bool hmac = false;
 
 	~hash_host() override
 	{
@@ -116,7 +117,7 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 			auto host = std::make_shared<algorithm_host>();
 			host->id = id;
 			host->digest = digest_for(id);
-			host->symmetric = id == u"AES";
+			host->symmetric = id == u"AES" || id == u"RC4";
 
 			if (!host->digest && !host->symmetric)
 			{
@@ -195,7 +196,7 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 			}
 			else if (name == property_block_length && algorithm->symmetric)
 			{
-				reported = aes_block_length;
+				reported = algorithm->id == u"RC4" ? 1 : aes_block_length;
 				status = write_dword(reported);
 			}
 			else if (name == property_chaining_mode)
@@ -249,7 +250,7 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 		});
 
 	state.redirect(mod, "BCryptCreateHash",
-		[st, make_object](vcpu&, const addr_t algorithm, emu_object<addr_t> hash,
+		[st, make_object](vcpu& cpu, const addr_t algorithm, emu_object<addr_t> hash,
 			const addr_t hash_object, const std::uint32_t hash_object_size,
 			const addr_t secret, const std::uint32_t secret_size,
 			const std::uint32_t flags) -> NTSTATUS
@@ -262,18 +263,33 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 			if (!hash)
 				return STATUS_INVALID_PARAMETER;
 
-			if (secret && secret_size)
-			{
-				THREAD_LOG_WARN("BCryptCreateHash: a keyed hash needs HMAC, which is not "
-					"backed here");
-				return STATUS_NOT_SUPPORTED;
-			}
-
 			auto host = std::make_shared<hash_host>();
 			host->ctx = EVP_MD_CTX_new();
 			host->digest = provider->digest;
 
-			if (!host->ctx || EVP_DigestInit_ex(host->ctx, host->digest, nullptr) != 1)
+			if (!host->ctx)
+				return STATUS_INSUFFICIENT_RESOURCES;
+
+			if (secret && secret_size)
+			{
+				auto& space = *cpu.curr_addr_space();
+				const auto key = read_bytes(space, secret, secret_size);
+				auto* pkey = EVP_PKEY_new_mac_key(EVP_PKEY_HMAC, nullptr,
+					key.data(), static_cast<int>(key.size()));
+
+				if (!pkey
+					|| EVP_DigestSignInit(host->ctx, nullptr, host->digest, nullptr, pkey) != 1)
+				{
+					if (pkey)
+						EVP_PKEY_free(pkey);
+					THREAD_LOG_WARN("BCryptCreateHash: HMAC init failed");
+					return STATUS_INSUFFICIENT_RESOURCES;
+				}
+
+				EVP_PKEY_free(pkey);
+				host->hmac = true;
+			}
+			else if (EVP_DigestInit_ex(host->ctx, host->digest, nullptr) != 1)
 				return STATUS_INSUFFICIENT_RESOURCES;
 
 			const auto addr = make_object(std::move(host));
@@ -300,7 +316,12 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 
 			const auto bytes = read_bytes(*cpu.curr_addr_space(), input, input_size);
 
-			if (!bytes.empty() && EVP_DigestUpdate(host->ctx, bytes.data(), bytes.size()) != 1)
+			const auto update_ok = bytes.empty()
+				|| (host->hmac
+					? EVP_DigestSignUpdate(host->ctx, bytes.data(), bytes.size()) == 1
+					: EVP_DigestUpdate(host->ctx, bytes.data(), bytes.size()) == 1);
+
+			if (!update_ok)
 				return STATUS_UNSUCCESSFUL;
 
 			THREAD_LOG_INFO("BCryptHashData(0x{:X}, {} bytes, flags=0x{:X})",
@@ -324,9 +345,14 @@ void modules::register_cng(win_kernel_state& state, proc_module& mod)
 				return STATUS_BUFFER_TOO_SMALL;
 
 			std::vector<std::uint8_t> digest(size);
-			unsigned int written = 0;
+			std::size_t written = size;
 
-			if (EVP_DigestFinal_ex(host->ctx, digest.data(), &written) != 1)
+			const auto final_ok = host->hmac
+				? EVP_DigestSignFinal(host->ctx, digest.data(), &written) == 1
+				: EVP_DigestFinal_ex(host->ctx, digest.data(),
+					reinterpret_cast<unsigned int*>(&written)) == 1;
+
+			if (!final_ok)
 				return STATUS_UNSUCCESSFUL;
 
 			cpu.curr_addr_space()->write_mem(output, digest.data(), written);

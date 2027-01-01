@@ -3,6 +3,10 @@
 #include "win_kernel.hpp"
 #include "../thread_scheduler.hpp"
 #include "../../util/log.hpp"
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -43,6 +47,20 @@ win::api_set_map load_kernel_api_set_map(const win_filesystem& fs)
 	return {};
 }
 
+struct ksr_stubs_t
+{
+	std::mutex mtx;
+	addr_t page = 0;
+	std::size_t next = 0;
+	std::map<std::string, addr_t> addrs;
+};
+
+ksr_stubs_t& ksr_stubs()
+{
+	static ksr_stubs_t stubs;
+	return stubs;
+}
+
 } 
 
 win_kernel_proc::win_kernel_proc(id_type id, win_kernel_state& kernel, std::shared_ptr<struct addr_space> space)
@@ -52,6 +70,62 @@ win_kernel_proc::win_kernel_proc(id_type id, win_kernel_state& kernel, std::shar
 addr_t win_kernel_proc::missing_import_stub(const std::string_view module,
 	const std::string_view symbol)
 {
+	if (symbol.starts_with("Ksr"))
+	{
+		auto& stubs = ksr_stubs();
+		std::scoped_lock lock(stubs.mtx);
+
+		if (const auto it = stubs.addrs.find(std::string(symbol)); it != stubs.addrs.end())
+			return it->second;
+
+		if (!stubs.page)
+		{
+			auto& space = kernel_.kernel_space();
+			const auto page = space.alloc(0x1000, prot_rw | prot_exec | prot_supervisor);
+
+			if (!page)
+				return 0;
+
+			const std::vector<std::uint8_t> bytes(0x1000, 0xC3);
+			space.write_mem(page, bytes.data(), bytes.size());
+			stubs.page = page;
+
+			kernel_.emu().hook_code(page, page + bytes.size() - 1,
+				[](vcpu& cpu, const addr_t addr, std::size_t)
+				{
+					auto& stubs = ksr_stubs();
+					std::string name;
+					{
+						std::scoped_lock l(stubs.mtx);
+
+						for (const auto& [sym, at] : stubs.addrs)
+						{
+							if (at == addr)
+							{
+								name = sym;
+								break;
+							}
+						}
+					}
+
+					THREAD_LOG_INFO("Ksr stub {}: kernel soft restart is not supported here "
+						"-> 0xC00000BB", name);
+
+					if (const auto conv = cpu.emu()->call_conv())
+						conv->ret(cpu, std::uint64_t{ 0xC00000BB });
+
+					cpu.set_pc(cpu.emu()->arch()->ret_addr(cpu));
+				});
+		}
+
+		if (stubs.next >= 0x1000)
+			return 0;
+
+		const auto stub = stubs.page + stubs.next++;
+		stubs.addrs[std::string(symbol)] = stub;
+		return stub;
+	}
+
 	return kernel_.missing_import_stub(module, symbol);
 }
 

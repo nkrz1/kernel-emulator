@@ -108,9 +108,41 @@ void modules::register_fltmgr(win_kernel_state& state, proc_module& mod)
 
 	auto* m = &mod;
 	state.redirect(mod, "FltGetRoutineAddress",
-		[m](vcpu&, emu_object<_UNICODE_STRING> routine_name) -> addr_t
+		[m](vcpu& cpu, const addr_t routine_name) -> addr_t
 		{
-			const auto name = narrow_wstring(win::read_unicode_string(routine_name));
+			if (!routine_name)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			std::string name;
+
+			try
+			{
+				std::vector<std::uint8_t> raw(128, 0);
+				space.read_mem(routine_name, raw.data(), raw.size());
+
+				const bool looks_ansi = raw[0] >= 0x20 && raw[0] < 0x7F
+					&& raw.size() > 1 && std::isprint(static_cast<unsigned char>(raw[1]));
+
+				if (looks_ansi)
+				{
+					const auto nul = std::find(raw.begin(), raw.end(), 0);
+					name.assign(reinterpret_cast<const char*>(raw.data()),
+						static_cast<std::size_t>(nul - raw.begin()));
+				}
+				else
+				{
+					name = narrow_wstring(win::read_unicode_string(
+						emu_object<_UNICODE_STRING>(space, routine_name)));
+				}
+			}
+			catch (const std::exception&)
+			{
+				THREAD_LOG_WARN("FltGetRoutineAddress(0x{:X}): the name cannot be read",
+					routine_name);
+				return 0;
+			}
+
 			const auto addr = m->find_export(name);
 
 			if (!addr)
@@ -365,6 +397,15 @@ void modules::register_fltmgr(win_kernel_state& state, proc_module& mod)
 			}
 
 			THREAD_LOG_INFO("FltReleaseFileNameInformation(0x{:X})", file_name_information);
+		});
+
+	state.redirect(mod, "FltParseFileName",
+		[](vcpu&, const addr_t file_name, const addr_t extension, const addr_t stream,
+			const addr_t final_component) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("FltParseFileName(name=0x{:X}, ext=0x{:X}, stream=0x{:X}, final=0x{:X}) "
+				"-> accepted without parsing", file_name, extension, stream, final_component);
+			return STATUS_SUCCESS;
 		});
 
 	state.redirect(mod, "FltParseFileNameInformation",

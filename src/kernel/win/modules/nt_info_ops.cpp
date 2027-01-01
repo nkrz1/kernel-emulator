@@ -48,6 +48,21 @@ void modules::register_ntoskrnl_info_ops(win_kernel_state& state, proc_module& m
 		return ticks;
 	});
 
+	state.redirect(mod, "KeQueryInterruptTimePrecise",
+		[](vcpu&, emu_object<std::uint64_t> out) -> std::uint64_t
+		{
+			const auto now = std::chrono::steady_clock::now().time_since_epoch();
+			const auto ticks = static_cast<std::uint64_t>(
+				std::chrono::duration_cast<win_ticks>(now).count());
+
+			if (out)
+				out.write(ticks);
+
+			THREAD_LOG_INFO("KeQueryInterruptTimePrecise(0x{:X}) -> {}",
+				out.address(), ticks);
+			return ticks;
+		});
+
 	state.redirect(mod, "KeQueryTimeIncrement", [](vcpu&) -> std::uint32_t
 	{
 		THREAD_LOG_INFO("KeQueryTimeIncrement() -> {}", clock_increment_100ns);
@@ -176,6 +191,21 @@ void modules::register_ntoskrnl_info_ops(win_kernel_state& state, proc_module& m
 
 		return eprocess;
 	});
+
+	state.redirect(mod, "PsGetThreadProcess",
+		[](vcpu&, emu_object<_ETHREAD> thread) -> addr_t
+		{
+			if (!thread)
+				return 0;
+
+			const auto process = thread.field(&_ETHREAD::Tcb).field(&_KTHREAD::Process).read();
+			const auto eprocess = static_cast<addr_t>(
+				reinterpret_cast<std::uintptr_t>(process));
+
+			THREAD_LOG_INFO("PsGetThreadProcess(0x{:X}) -> 0x{:X}",
+				thread.address(), eprocess);
+			return eprocess;
+		});
 
 	state.redirect(mod, "PsGetProcessId",
 		[](vcpu&, emu_object<_EPROCESS> process) -> addr_t
@@ -356,14 +386,16 @@ void modules::register_ntoskrnl_info_ops(win_kernel_state& state, proc_module& m
 			{
 				const auto condition = static_cast<std::uint8_t>(
 					(condition_mask >> (6 * 3)) & 7);
-				const auto wanted = info.wSuiteMask;
+				const auto wanted = static_cast<std::uint32_t>(info.wSuiteMask);
+				const auto actual = win_suite_mask;
 
 				if (wanted)
 				{
-					
-					if (condition == ver_and || condition == ver_or)
-						ok = false;
-					else if (!satisfies(condition, wanted, 0))
+					if (condition == ver_and)
+						ok = (actual & wanted) == wanted;
+					else if (condition == ver_or)
+						ok = (actual & wanted) != 0;
+					else if (!satisfies(condition, wanted, actual))
 						ok = false;
 				}
 			}
@@ -449,5 +481,45 @@ void modules::register_ntoskrnl_info_ops(win_kernel_state& state, proc_module& m
 			THREAD_LOG_INFO("RtlTimeToTimeFields({}) -> {}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
 				time.read(), out.Year, out.Month, out.Day, out.Hour, out.Minute,
 				out.Second, out.Milliseconds);
+		});
+
+	state.redirect(mod, "RtlTimeFieldsToTime",
+		[](vcpu&, emu_object<_TIME_FIELDS> time_fields, emu_object<std::int64_t> time)
+			-> std::uint8_t
+		{
+			if (!time_fields || !time)
+				return 0;
+
+			namespace chrono = std::chrono;
+
+			const auto f = time_fields.read();
+			const chrono::year_month_day date{
+				chrono::year{ f.Year },
+				chrono::month{ static_cast<unsigned>(f.Month) },
+				chrono::day{ static_cast<unsigned>(f.Day) } };
+
+			if (!date.ok() || f.Hour < 0 || f.Hour > 23 || f.Minute < 0 || f.Minute > 59
+				|| f.Second < 0 || f.Second > 59 || f.Milliseconds < 0 || f.Milliseconds > 999)
+			{
+				THREAD_LOG_WARN("RtlTimeFieldsToTime: {}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} "
+					"is not a valid time", f.Year, f.Month, f.Day, f.Hour, f.Minute,
+					f.Second, f.Milliseconds);
+				return 0;
+			}
+
+			const auto point = chrono::sys_days{ date }
+				+ chrono::hours{ f.Hour } + chrono::minutes{ f.Minute }
+				+ chrono::seconds{ f.Second } + chrono::milliseconds{ f.Milliseconds };
+
+			const auto since_1970 = chrono::duration_cast<win_ticks>(
+				point.time_since_epoch()).count();
+			const auto value = since_1970 + win_epoch_delta_100ns;
+
+			time.write(value);
+
+			THREAD_LOG_INFO("RtlTimeFieldsToTime({}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}) -> {}",
+				f.Year, f.Month, f.Day, f.Hour, f.Minute, f.Second, f.Milliseconds, value);
+
+			return 1;
 		});
 }

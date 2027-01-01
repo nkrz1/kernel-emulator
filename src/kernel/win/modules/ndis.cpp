@@ -70,6 +70,13 @@ void modules::register_ndis(win_kernel_state& state, proc_module& mod)
 		});
 
 	
+	state.redirect(mod, "NdisGetThreadObjectCompartmentId",
+		[](vcpu&, const addr_t thread) -> std::uint32_t
+		{
+			THREAD_LOG_INFO("NdisGetThreadObjectCompartmentId(thread=0x{:X}) -> 0", thread);
+			return 0;
+		});
+
 	state.redirect(mod, "NdisDllInitialize",
 		[](vcpu&) -> NTSTATUS
 		{
@@ -176,39 +183,209 @@ void modules::register_ndis(win_kernel_state& state, proc_module& mod)
 	
 	
 	state.redirect(mod, "NdisMRegisterMiniportDriver",
-		[](vcpu&, const addr_t driver_object, const addr_t registry_path,
+		[st](vcpu&, const addr_t driver_object, const addr_t registry_path,
 			const addr_t wrapper_context, const addr_t characteristics,
-			const addr_t miniport_driver_handle) -> std::int32_t
+			emu_object<addr_t> miniport_driver_handle) -> std::int32_t
 		{
+			if (!miniport_driver_handle)
+				return static_cast<std::int32_t>(STATUS_INVALID_PARAMETER);
+
+			const auto handle = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			if (!handle)
+				return static_cast<std::int32_t>(STATUS_INSUFFICIENT_RESOURCES);
+
+			miniport_driver_handle.write(handle);
 			THREAD_LOG_INFO("NdisMRegisterMiniportDriver(driver=0x{:X}, characteristics=0x{:X}) "
-				"-> failure: no adapter here", driver_object, characteristics);
+				"-> 0x{:X}: no adapter here", driver_object, characteristics, handle);
 			(void)registry_path;
 			(void)wrapper_context;
-			(void)miniport_driver_handle;
-			return static_cast<std::int32_t>(STATUS_UNSUCCESSFUL);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
 		});
 
 	state.redirect(mod, "NdisRegisterProtocolDriver",
-		[](vcpu&, const addr_t driver_object, const addr_t protocol_driver_characteristics,
-			const addr_t protocol_driver_handle) -> std::int32_t
+		[st](vcpu&, const addr_t driver_object, const addr_t protocol_driver_characteristics,
+			emu_object<addr_t> protocol_driver_handle) -> std::int32_t
 		{
+			if (!protocol_driver_handle)
+				return static_cast<std::int32_t>(STATUS_INVALID_PARAMETER);
+
+			const auto handle = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			if (!handle)
+				return static_cast<std::int32_t>(STATUS_INSUFFICIENT_RESOURCES);
+
+			protocol_driver_handle.write(handle);
 			THREAD_LOG_INFO("NdisRegisterProtocolDriver(driver=0x{:X}, characteristics=0x{:X}) "
-				"-> failure: no adapter here", driver_object, protocol_driver_characteristics);
-			(void)protocol_driver_handle;
-			return static_cast<std::int32_t>(STATUS_UNSUCCESSFUL);
+				"-> 0x{:X}: no adapter here", driver_object, protocol_driver_characteristics, handle);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
 		});
 
 	state.redirect(mod, "NdisRegisterDeviceEx",
-		[](vcpu&, const addr_t driver_handle, const addr_t device_object,
-			const addr_t device_name, const addr_t device_characteristics,
-			const addr_t ndis_device_handle) -> std::int32_t
+		[st](vcpu&, const addr_t ndis_handle, const addr_t attributes,
+			emu_object<addr_t> device_object_out, emu_object<addr_t> ndis_device_handle) -> std::int32_t
 		{
-			THREAD_LOG_INFO("NdisRegisterDeviceEx(driver=0x{:X}, name=0x{:X}) -> failure: "
-				"no device here", driver_handle, device_name);
-			(void)device_object;
-			(void)device_characteristics;
-			(void)ndis_device_handle;
-			return static_cast<std::int32_t>(STATUS_UNSUCCESSFUL);
+			if (!device_object_out || !ndis_device_handle)
+				return static_cast<std::int32_t>(STATUS_INVALID_PARAMETER);
+
+			auto& space = st->kernel_space();
+			std::string name;
+			std::uint32_t extension_size = 0;
+
+			if (attributes)
+			{
+				const auto name_ptr = space.read_mem<addr_t>(attributes + 0x08);
+				if (name_ptr)
+					name = narrow_wstring(win::read_unicode_string(
+						emu_object<_UNICODE_STRING>(space, name_ptr)));
+				extension_size = space.read_mem<std::uint32_t>(attributes + 0x20);
+			}
+
+			const auto extension_bytes = (extension_size + 7) & ~std::uint32_t{7};
+			const auto body_size = sizeof(_DEVICE_OBJECT) + extension_bytes;
+
+			auto host = std::make_shared<device_host>();
+			host->name = name;
+
+			const std::vector<std::uint8_t> body(body_size, 0);
+			const auto addr = st->objs.create_object(0, body.data(), body.size(),
+				std::move(host), prot_rw | prot_supervisor);
+
+			if (!addr)
+				return static_cast<std::int32_t>(STATUS_INSUFFICIENT_RESOURCES);
+
+			_DEVICE_OBJECT device{};
+			device.Type = io_type_device;
+			device.Size = static_cast<unsigned short>(body_size);
+			device.ReferenceCount = 1;
+			device.DeviceType = 0x22;
+			device.StackSize = 1;
+			if (extension_bytes)
+				device.DeviceExtension = guest_ptr<void>(addr + sizeof(_DEVICE_OBJECT));
+
+			emu_object<_DEVICE_OBJECT>(space, addr).write(device);
+			if (!name.empty())
+				st->register_device(name, addr);
+
+			device_object_out.write(addr);
+			ndis_device_handle.write(addr);
+
+			THREAD_LOG_INFO("NdisRegisterDeviceEx(handle=0x{:X}, name='{}', extension=0x{:X}) "
+				"-> device=0x{:X}: there is no PnP here, the device stays idle",
+				ndis_handle, name, extension_size, addr);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisDeregisterDeviceEx",
+		[](vcpu&, const addr_t ndis_device_handle)
+		{
+			THREAD_LOG_INFO("NdisDeregisterDeviceEx(0x{:X})", ndis_device_handle);
+		});
+
+	state.redirect(mod, "NdisGetDeviceReservedExtension",
+		[st](vcpu&, const addr_t device_object) -> addr_t
+		{
+			if (!device_object)
+				return 0;
+
+			auto& space = st->kernel_space();
+			const auto extension = space.read_mem<addr_t>(device_object + 0x40);
+			THREAD_LOG_INFO("NdisGetDeviceReservedExtension(device=0x{:X}) -> 0x{:X}",
+				device_object, extension);
+			return extension;
+		});
+
+	state.redirect(mod, "NdisMDeregisterMiniportDriver",
+		[](vcpu&, const addr_t miniport_driver_handle)
+		{
+			THREAD_LOG_INFO("NdisMDeregisterMiniportDriver(0x{:X}): no adapter was started",
+				miniport_driver_handle);
+		});
+
+	state.redirect(mod, "NdisDeregisterProtocolDriver",
+		[](vcpu&, const addr_t protocol_driver_handle)
+		{
+			THREAD_LOG_INFO("NdisDeregisterProtocolDriver(0x{:X}): no adapter was started",
+				protocol_driver_handle);
+		});
+
+	state.redirect(mod, "NdisSetOptionalHandlers",
+		[](vcpu&, const addr_t handle, const addr_t optional_handlers) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisSetOptionalHandlers(handle=0x{:X}, handlers=0x{:X}) "
+				"-> success: nothing here calls them", handle, optional_handlers);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisRegisterProtocol",
+		[st](vcpu&, emu_object<std::uint32_t> status_out, emu_object<addr_t> handle_out,
+			const addr_t characteristics, const std::uint32_t characteristics_length)
+		{
+			const auto handle = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			if (status_out)
+				status_out.write(handle ? 0 : static_cast<std::uint32_t>(STATUS_INSUFFICIENT_RESOURCES));
+			if (handle_out)
+				handle_out.write(handle);
+			THREAD_LOG_INFO("NdisRegisterProtocol(chars=0x{:X}, length={}) -> 0x{:X}: "
+				"no adapter here", characteristics, characteristics_length, handle);
+		});
+
+	state.redirect(mod, "NdisOpenConfigurationEx",
+		[st](vcpu&, const addr_t configuration_object, emu_object<addr_t> handle_out) -> std::int32_t
+		{
+			if (!handle_out)
+				return static_cast<std::int32_t>(STATUS_INVALID_PARAMETER);
+
+			const auto handle = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			if (!handle)
+				return static_cast<std::int32_t>(STATUS_INSUFFICIENT_RESOURCES);
+
+			handle_out.write(handle);
+			THREAD_LOG_INFO("NdisOpenConfigurationEx(object=0x{:X}) -> 0x{:X}: no configuration here",
+				configuration_object, handle);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisOpenConfigurationKeyByName",
+		[st](vcpu&, const addr_t configuration_handle, const addr_t subkey_name,
+			emu_object<addr_t> subkey_handle_out) -> std::int32_t
+		{
+			if (!subkey_handle_out)
+				return static_cast<std::int32_t>(STATUS_INVALID_PARAMETER);
+
+			const auto handle = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			if (!handle)
+				return static_cast<std::int32_t>(STATUS_INSUFFICIENT_RESOURCES);
+
+			subkey_handle_out.write(handle);
+			THREAD_LOG_INFO("NdisOpenConfigurationKeyByName(handle=0x{:X}, name=0x{:X}) -> 0x{:X}: "
+				"empty configuration", configuration_handle, subkey_name, handle);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisCloseConfiguration",
+		[](vcpu&, const addr_t configuration_handle)
+		{
+			THREAD_LOG_INFO("NdisCloseConfiguration(0x{:X})", configuration_handle);
+		});
+
+	state.redirect(mod, "NdisDeregisterProtocol",
+		[](vcpu&, emu_object<std::uint32_t> status_out, const addr_t protocol_handle)
+		{
+			if (status_out)
+				status_out.write(0);
+			THREAD_LOG_INFO("NdisDeregisterProtocol(0x{:X}): no adapter was started",
+				protocol_handle);
+		});
+
+	state.redirect(mod, "NdisReadConfiguration",
+		[](vcpu&, emu_object<std::uint32_t> status_out, emu_object<addr_t> parameter_out,
+			const addr_t configuration_handle, const addr_t keyword, const std::uint32_t parameter_type)
+		{
+			if (status_out)
+				status_out.write(static_cast<std::uint32_t>(STATUS_UNSUCCESSFUL));
+			if (parameter_out)
+				parameter_out.write(0);
+			THREAD_LOG_INFO("NdisReadConfiguration(handle=0x{:X}, keyword=0x{:X}, type={}) "
+				"-> not found", configuration_handle, keyword, parameter_type);
 		});
 
 	
@@ -438,6 +615,112 @@ void modules::register_ndis(win_kernel_state& state, proc_module& mod)
 		{
 			THREAD_LOG_INFO("NdisFreeTimerObject(0x{:X})", timer_object);
 			st->pool.free(timer_object);
+		});
+
+	state.redirect(mod, "NdisQueryDiagnosticSetting",
+		[](vcpu&, const addr_t handle, const std::uint32_t setting, const addr_t value)
+			-> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisQueryDiagnosticSetting(handle=0x{:X}, setting={}, out=0x{:X}) "
+				"-> not supported", handle, setting, value);
+			return static_cast<std::int32_t>(STATUS_NOT_SUPPORTED);
+		});
+
+	state.redirect(mod, "NdisMRegisterMiniport",
+		[](vcpu&, const addr_t wrapper, const addr_t characteristics,
+			const std::uint32_t length) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisMRegisterMiniport(wrapper=0x{:X}, characteristics=0x{:X}, "
+				"length={}) -> success: there is no adapter here", wrapper, characteristics, length);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisMRegisterUnloadHandler",
+		[](vcpu&, const addr_t wrapper, const addr_t handler)
+		{
+			THREAD_LOG_INFO("NdisMRegisterUnloadHandler(wrapper=0x{:X}, handler=0x{:X})",
+				wrapper, handler);
+		});
+
+	state.redirect(mod, "NdisMRegisterWdiMiniportDriver",
+		[](vcpu&, const addr_t driver_object, const addr_t registry_path,
+			const addr_t characteristics, const addr_t handle) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisMRegisterWdiMiniportDriver(driver=0x{:X}, chars=0x{:X}) "
+				"-> success: there is no adapter here", driver_object, characteristics);
+			(void)registry_path; (void)handle;
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisMDeregisterWdiMiniportDriver",
+		[](vcpu&, const addr_t driver_handle)
+		{
+			THREAD_LOG_INFO("NdisMDeregisterWdiMiniportDriver(0x{:X})", driver_handle);
+		});
+
+	state.redirect(mod, "NdisLWMRegisterMiniportDriver",
+		[](vcpu&, const addr_t driver_object, const addr_t characteristics,
+			const addr_t handle) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisLWMRegisterMiniportDriver(driver=0x{:X}, chars=0x{:X}) "
+				"-> success: there is no adapter here", driver_object, characteristics);
+			(void)handle;
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisGeneratePartialCancelId", []() -> std::uint8_t
+	{
+		THREAD_LOG_INFO("NdisGeneratePartialCancelId() -> 0");
+		return 0;
+	});
+
+	state.redirect(mod, "NdisAllocateIoWorkItem",
+		[st](vcpu&, const addr_t adapter_handle) -> addr_t
+		{
+			const auto work_item = st->pool.allocate(0x40, pool_tag("Ndis"), true);
+			THREAD_LOG_INFO("NdisAllocateIoWorkItem(adapter=0x{:X}) -> 0x{:X}",
+				adapter_handle, work_item);
+			return work_item;
+		});
+
+	state.redirect(mod, "NdisQueueIoWorkItem",
+		[](vcpu&, const addr_t work_item, const addr_t routine, const addr_t context)
+			-> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisQueueIoWorkItem(item=0x{:X}, routine=0x{:X}, context=0x{:X}) "
+				": accepted, and nothing here runs work items", work_item, routine, context);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "KLoaderRegisterModule",
+		[](vcpu&, const addr_t module, const addr_t a1, const std::uint32_t a2) -> std::int32_t
+		{
+			THREAD_LOG_INFO("KLoaderRegisterModule(module=0x{:X}, a1=0x{:X}, a2={})",
+				module, a1, a2);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisFreeNetBufferListPool",
+		[st](vcpu&, const addr_t pool) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisFreeNetBufferListPool(0x{:X})", pool);
+			st->pool.free(pool);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisFreeNetBufferPool",
+		[st](vcpu&, const addr_t pool) -> std::int32_t
+		{
+			THREAD_LOG_INFO("NdisFreeNetBufferPool(0x{:X})", pool);
+			st->pool.free(pool);
+			return static_cast<std::int32_t>(STATUS_SUCCESS);
+		});
+
+	state.redirect(mod, "NdisTerminateWrapper",
+		[](vcpu&, const addr_t wrapper, const addr_t system_specific)
+		{
+			THREAD_LOG_INFO("NdisTerminateWrapper(wrapper=0x{:X}, system=0x{:X})",
+				wrapper, system_specific);
 		});
 
 	state.redirect(mod, "NdisFreeMemoryWithTag",

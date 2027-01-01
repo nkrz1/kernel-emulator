@@ -157,6 +157,14 @@ struct win_kernel_state : kernel_state
 		win::seed_registry(*this);
 		win::seed_filesystem(*this);
 
+		// Core devices that exist on every Windows boot, so drivers that open
+		// them with IoGetDeviceObjectPointer or NtOpenFile can continue.
+		for (const std::string_view stub : { "\\Device\\CNG", "\\Device\\VolMgrControl" })
+		{
+			if (!find_device(stub))
+				create_stub_device(stub);
+		}
+
 		space.mmu_->map_virt(space, kuser_shared_data_kernel_va,
 			sizeof(_KUSER_SHARED_DATA), prot_rw | prot_supervisor);
 		kuser_shared_data = emu_object<_KUSER_SHARED_DATA>(space, kuser_shared_data_kernel_va,
@@ -525,6 +533,34 @@ struct win_kernel_state : kernel_state
 	
 	
 	
+	[[nodiscard]] addr_t create_stub_device(const std::string_view name)
+	{
+		auto& space = kernel_space();
+
+		auto host = std::make_shared<device_host>();
+		host->name = std::string(name);
+
+		const auto body_size = sizeof(_DEVICE_OBJECT) + 0x100;
+		const std::vector<std::uint8_t> body(body_size, 0);
+		const auto addr = objs.create_object(0, body.data(), body.size(),
+			std::move(host), prot_rw | prot_supervisor);
+
+		if (!addr)
+			return 0;
+
+		_DEVICE_OBJECT device{};
+		device.Type = io_type_device;
+		device.Size = static_cast<unsigned short>(body_size);
+		device.ReferenceCount = 1;
+		device.DeviceType = 0x22;
+		device.StackSize = 1;
+		device.DeviceExtension = guest_ptr<void>(addr + sizeof(_DEVICE_OBJECT));
+
+		emu_object<_DEVICE_OBJECT>(space, addr).write(device);
+		register_device(name, addr);
+		return addr;
+	}
+
 	void register_device(const std::string_view name, const addr_t device)
 	{
 		if (!name.empty() && device)
@@ -664,6 +700,7 @@ private:
 
 		std::scoped_lock lock(list_mtx_);
 		auto obj = active_process_list.push_back(ep);
+		objs.register_object(obj.address(), {});
 
 		kprocess_thread_list(space, obj.address(),
 			std::format("KPROCESS.ThreadListHead[pid={}]", id), true).init();
@@ -837,6 +874,13 @@ public:
 		{
 			LOG_ERR("irp: 0x{:X} is not a device object", req.device_object);
 			return { STATUS_INVALID_PARAMETER, 0 };
+		}
+
+		if (!device->driver_object)
+		{
+			LOG_INFO("irp: stub device '{}' completes major 0x{:X} here -> success",
+				device->name, req.major);
+			return { STATUS_SUCCESS, 0 };
 		}
 
 		const auto routine = space.read_mem<addr_t>(device->driver_object

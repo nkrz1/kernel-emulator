@@ -91,6 +91,7 @@ public:
 	void run_all(const std::chrono::milliseconds runtime = default_thread_runtime,
 		const std::function<bool()>& stop_when = {})
 	{
+		scheduler_.reset();
 		std::atomic<std::size_t> live{cpus().size()};
 		std::vector<std::thread> hosts;
 		hosts.reserve(cpus().size());

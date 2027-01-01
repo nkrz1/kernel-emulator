@@ -199,7 +199,8 @@ bool win_thread::is_ready(vcpu& cpu)
 
 	const auto finish = [&](const NTSTATUS status)
 	{
-		conv->set_ret(cpu, *this, status);
+		conv->set_ret(cpu, *this,
+			wait_->return_true ? std::uint64_t{ 1 } : std::uint64_t{ static_cast<std::uint32_t>(status) });
 
 		
 		sleep_for(std::chrono::milliseconds(0));

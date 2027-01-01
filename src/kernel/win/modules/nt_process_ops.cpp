@@ -403,6 +403,19 @@ void modules::register_ntoskrnl_process_ops(win_kernel_state& state, proc_module
 				"PsSetCreateThreadNotifyRoutine", notify_routine);
 		});
 
+	state.redirect(mod, "PsSetCreateThreadNotifyRoutineEx",
+		[notify](vcpu&, const addr_t first, const addr_t second, const std::uint32_t third)
+			-> NTSTATUS
+		{
+			
+			
+			const auto routine = first ? first : second;
+			(void)third;
+
+			return add_notify(notify->thread, max_thread_notify_routines,
+				"PsSetCreateThreadNotifyRoutineEx", routine);
+		});
+
 	state.redirect(mod, "PsRemoveCreateThreadNotifyRoutine",
 		[notify](vcpu&, const addr_t notify_routine) -> NTSTATUS
 		{

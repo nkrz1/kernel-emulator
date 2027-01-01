@@ -88,11 +88,12 @@ std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
 
 	for (const std::string_view boot_name : { "mup.sys", "msrpc.sys", "netio.sys", "wpprecorder.sys",
 		"wdfldr.sys", "storport.sys", "hidclass.sys", "classpnp.sys", "ks.sys",
-		"usbport.sys", "portcls.sys", "pciidex.sys", "ataport.sys", "fwpkclnt.sys" })
+		"usbport.sys", "portcls.sys", "pciidex.sys", "ataport.sys", "fwpkclnt.sys",
+		"dxgkrnl.sys" })
 	{
 		const auto boot = proc.find_module(boot_name);
 
-		if (!boot || !started_boot_drivers.insert(boot->addr).second)
+		if (!boot || boot->addr == driver->addr || !started_boot_drivers.insert(boot->addr).second)
 			continue;
 
 		const auto boot_service = widen_string(
@@ -125,7 +126,52 @@ std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
 
 	const auto args = kernel.create_driver(*driver, service);
 
-	const auto entry = win.create_kernel_thread(cpu, driver->entry_point);
+	/**
+	 * Crash dump drivers are not normal drivers: their DriverEntry expects a
+	 * PDUMP_INITIALIZATION_CONTEXT from the dump stack in RDX. Loading them with
+	 * the regular (DriverObject, RegistryPath) contract makes them fault, and no
+	 * dump is running here, so they return STATUS_SUCCESS without running it.
+	 */
+	static constexpr std::string_view crash_dump_drivers[] = {
+		"diskdump.sys", "dumpata.sys", "dumpsd.sys", "dumpsdport.sys" };
+
+	if (std::ranges::find(crash_dump_drivers, ascii_lower(file)) != std::end(crash_dump_drivers))
+	{
+		LOG_INFO("{} is a crash dump driver and needs a dump context, so its DriverEntry is skipped", name);
+
+		auto entry = win.create_kernel_thread(cpu, driver->entry_point);
+
+		if (!entry)
+		{
+			LOG_ERR("failed to create a thread for {}", name);
+			return {};
+		}
+
+		conv->set_ret(cpu, *entry, STATUS_SUCCESS);
+		entry->finish();
+		return entry;
+	}
+
+	auto dll_init = driver->entry_point == driver->addr
+		? driver->find_export("DllInitialize") : std::nullopt;
+
+	if (!dll_init)
+	{
+		const auto drv_entry = driver->find_export("DriverEntry");
+
+		/**
+		 * Some kernel DLLs (winhv.sys, winhvr.sys) export DriverEntry as a
+		 * one-byte int3 trap. GsDriverEntry calls it and stops the machine.
+		 * They are initialized through their DllInitialize export instead.
+		 */
+		if (drv_entry && *drv_entry >= driver->addr
+			&& *drv_entry - driver->addr < driver->image.size()
+			&& driver->image[*drv_entry - driver->addr] == 0xCC)
+			dll_init = driver->find_export("DllInitialize");
+	}
+
+	const auto entry = win.create_kernel_thread(cpu,
+		dll_init.value_or(driver->entry_point));
 
 	if (!entry)
 	{
@@ -133,7 +179,11 @@ std::shared_ptr<thread> setup_driver(guest::win_emulator& win,
 		return {};
 	}
 
-	conv->set_arg(cpu, *entry, 0, args.driver_object.address());
+	if (dll_init)
+		LOG_INFO("{} has no usable DriverEntry, so its DllInitialize export runs instead", name);
+
+	conv->set_arg(cpu, *entry, 0, dll_init
+		? args.registry_path.address() : args.driver_object.address());
 	conv->set_arg(cpu, *entry, 1, args.registry_path.address());
 
 	return entry;

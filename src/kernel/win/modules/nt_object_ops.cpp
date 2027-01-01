@@ -188,6 +188,18 @@ void modules::register_ntoskrnl_object_ops(win_kernel_state& state, proc_module&
 
 	state.redirect_ntzw(mod, "Close", close_fn);
 
+	state.redirect(mod, "ObCloseHandle",
+		[close_fn](vcpu& cpu, const std::uint64_t handle,
+			const std::uint8_t previous_mode) -> NTSTATUS
+		{
+			THREAD_LOG_INFO("ObCloseHandle(handle=0x{:X}, mode={})", handle, previous_mode);
+
+			if (!handle)
+				return STATUS_INVALID_HANDLE;
+
+			return close_fn(cpu, handle);
+		});
+
 	
 	state.redirect(mod, "ObRegisterCallbacks",
 		[&objs = state.objs](vcpu& cpu, emu_object<void> callback_registration,

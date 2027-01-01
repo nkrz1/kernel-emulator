@@ -41,6 +41,7 @@ public:
 		
 		bool satisfied = false;
 		NTSTATUS status = 0;
+		bool return_true = false;
 	};
 
 	void begin_wait(wait_state w);

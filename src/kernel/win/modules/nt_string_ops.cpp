@@ -526,8 +526,8 @@ void modules::register_ntoskrnl_string_ops(win_kernel_state& state, proc_module&
 		});
 
 	state.redirect(mod, "RtlIntegerToUnicodeString",
-		[](vcpu& cpu, emu_object<_UNICODE_STRING> string, const std::uint32_t value,
-			const std::uint32_t base) -> NTSTATUS
+		[](vcpu& cpu, const std::uint32_t value, const std::uint32_t base,
+			emu_object<_UNICODE_STRING> string) -> NTSTATUS
 		{
 			if (!string)
 				return STATUS_INVALID_PARAMETER;
@@ -687,6 +687,310 @@ void modules::register_ntoskrnl_string_ops(win_kernel_state& state, proc_module&
 		});
 
 	
+	state.redirect(mod, "RtlCreateUnicodeString",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> destination, const addr_t source) -> bool
+		{
+			if (!destination || !source)
+				return false;
+
+			const auto text = guest::read_wstring(*cpu.curr_addr_space(), source);
+			const auto length = text.size() * sizeof(char16_t);
+			const auto needed = length + sizeof(char16_t);
+
+			if (needed > max_counted_string_bytes)
+			{
+				THREAD_LOG_WARN("RtlCreateUnicodeString: '{}' needs {} bytes, which a counted "
+					"string cannot describe", narrow_wstring(text), needed);
+				return false;
+			}
+
+			const auto buffer = st->pool.allocate(needed, string_pool_tag, true);
+
+			if (!buffer)
+			{
+				THREAD_LOG_ERR("RtlCreateUnicodeString: out of pool for {} bytes", needed);
+				return false;
+			}
+
+			auto& space = *cpu.curr_addr_space();
+
+			if (length)
+				space.write_mem(buffer, text.data(), length);
+
+			space.write_mem<char16_t>(buffer + length, u'\0');
+
+			destination.write(_UNICODE_STRING{
+				.Length = static_cast<unsigned short>(length),
+				.MaximumLength = static_cast<unsigned short>(needed),
+				.Buffer = guest_ptr<char16_t>(buffer),
+			});
+
+			THREAD_LOG_INFO("RtlCreateUnicodeString('{}', dest=0x{:X}) -> true (0x{:X})",
+				narrow_wstring(text), destination.address(), buffer);
+			return true;
+		});
+
+	state.redirect(mod, "RtlHashUnicodeString",
+		[](vcpu&, emu_object<_UNICODE_STRING> string, const std::uint8_t case_insensitive,
+			const std::uint16_t algorithm, emu_object<std::uint32_t> hash_value) -> NTSTATUS
+		{
+			if (!string || !hash_value)
+				return STATUS_INVALID_PARAMETER;
+
+			if (algorithm != 0 && algorithm != 1)
+				return STATUS_INVALID_PARAMETER;
+
+			const auto text = win::read_unicode_string(string);
+			std::uint32_t hash = 0;
+
+			for (auto c : text)
+			{
+				if (case_insensitive && c >= u'a' && c <= u'z')
+					c = static_cast<char16_t>(c - 32);
+
+				hash = hash * 65599u + static_cast<std::uint16_t>(c);
+			}
+
+			hash_value.write(hash);
+
+			THREAD_LOG_INFO("RtlHashUnicodeString('{}', ci={}, alg={}) -> 0x{:X}",
+				narrow_wstring(text), case_insensitive, algorithm, hash);
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlDowncaseUnicodeString",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> destination,
+			emu_object<_UNICODE_STRING> source, const std::uint8_t allocate) -> NTSTATUS
+		{
+			if (!destination || !source)
+				return STATUS_INVALID_PARAMETER;
+
+			const auto original = win::read_unicode_string(source);
+			std::u16string text = original;
+
+			for (auto& c : text)
+			{
+				if (c >= u'A' && c <= u'Z')
+					c = static_cast<char16_t>(c + 32);
+			}
+
+			const auto length = text.size() * sizeof(char16_t);
+			const auto needed = length + sizeof(char16_t);
+
+			if (needed > max_counted_string_bytes)
+				return STATUS_INVALID_PARAMETER_2;
+
+			auto out = destination.read();
+
+			if (allocate)
+			{
+				const auto buffer = st->pool.allocate(needed, string_pool_tag, true);
+
+				if (!buffer)
+					return STATUS_NO_MEMORY;
+
+				out.Buffer = guest_ptr<char16_t>(buffer);
+				out.MaximumLength = static_cast<unsigned short>(needed);
+			}
+			else if (needed > out.MaximumLength)
+			{
+				return STATUS_BUFFER_OVERFLOW;
+			}
+
+			out.Length = static_cast<unsigned short>(length);
+			destination.write(out);
+
+			auto& space = *cpu.curr_addr_space();
+			const auto buffer = guest_va(out.Buffer);
+
+			if (buffer)
+			{
+				if (length)
+					space.write_mem(buffer, text.data(), length);
+
+				space.write_mem<char16_t>(buffer + length, u'\0');
+			}
+
+			THREAD_LOG_INFO("RtlDowncaseUnicodeString('{}', allocate={}) -> '{}'",
+				narrow_wstring(original), allocate, narrow_wstring(text));
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlInt64ToUnicodeString",
+		[](vcpu& cpu, const std::uint64_t value, const std::uint32_t base,
+			emu_object<_UNICODE_STRING> string) -> NTSTATUS
+		{
+			if (!string)
+				return STATUS_INVALID_PARAMETER;
+
+			const auto radix = base ? base : 10;
+
+			if (radix != 2 && radix != 8 && radix != 10 && radix != 16)
+				return STATUS_INVALID_PARAMETER;
+
+			constexpr char digits[] = "0123456789ABCDEF";
+			std::u16string text;
+			auto v = value;
+
+			do
+			{
+				text.insert(text.begin(), static_cast<char16_t>(digits[v % radix]));
+				v /= radix;
+			} while (v);
+
+			const auto length = text.size() * sizeof(char16_t);
+			auto out = string.read();
+			out.Length = static_cast<unsigned short>(length);
+			string.write(out);
+
+			if (length > out.MaximumLength)
+			{
+				THREAD_LOG_WARN("RtlInt64ToUnicodeString(0x{:X}, base={}): needs {} bytes, "
+					"buffer holds {}", value, radix, length, out.MaximumLength);
+				return STATUS_BUFFER_OVERFLOW;
+			}
+
+			auto& space = *cpu.curr_addr_space();
+			const auto buffer = guest_va(out.Buffer);
+
+			if (buffer)
+			{
+				if (length)
+					space.write_mem(buffer, text.data(), length);
+
+				if (out.MaximumLength > length)
+					space.write_mem<char16_t>(buffer + length, u'\0');
+			}
+
+			THREAD_LOG_INFO("RtlInt64ToUnicodeString(0x{:X}, base={}) -> '{}'",
+				value, radix, narrow_wstring(text));
+			return STATUS_SUCCESS;
+		});
+
+	state.redirect(mod, "RtlGetNtSystemRoot",
+		[st](vcpu& cpu) -> addr_t
+		{
+			const std::u16string root = u"C:\\Windows";
+			const auto bytes = (root.size() + 1) * sizeof(char16_t);
+			const auto buffer = st->pool.allocate(bytes, string_pool_tag, true);
+
+			if (!buffer)
+				return 0;
+
+			auto& space = *cpu.curr_addr_space();
+			space.write_mem(buffer, root.data(), root.size() * sizeof(char16_t));
+			space.write_mem<char16_t>(buffer + root.size() * sizeof(char16_t), u'\0');
+
+			THREAD_LOG_INFO("RtlGetNtSystemRoot() -> 0x{:X} ('{}')",
+				buffer, narrow_wstring(root));
+			return buffer;
+		});
+
+	state.redirect(mod, "RtlEqualString",
+		[](vcpu& cpu, emu_object<_STRING> string1, emu_object<_STRING> string2,
+			const std::uint8_t case_insensitive) -> bool
+		{
+			auto& space = *cpu.curr_addr_space();
+			const auto read_ansi = [&space](emu_object<_STRING> string) -> std::string
+			{
+				if (!string)
+					return {};
+
+				const auto s = string.read();
+				std::string out;
+
+				if (s.Length && guest_va(s.Buffer))
+				{
+					out.resize(s.Length);
+					space.read_mem(guest_va(s.Buffer), out.data(), s.Length);
+				}
+
+				return out;
+			};
+
+			auto a = read_ansi(string1);
+			auto b = read_ansi(string2);
+			bool result = a.size() == b.size();
+
+			for (std::size_t i = 0; result && i < a.size(); ++i)
+			{
+				auto x = static_cast<unsigned char>(a[i]);
+				auto y = static_cast<unsigned char>(b[i]);
+
+				if (case_insensitive)
+				{
+					if (x >= 'a' && x <= 'z') x = static_cast<unsigned char>(x - 32);
+					if (y >= 'a' && y <= 'z') y = static_cast<unsigned char>(y - 32);
+				}
+
+				result = x == y;
+			}
+
+			THREAD_LOG_INFO("RtlEqualString('{}', '{}', ci={}) -> {}",
+				a, b, case_insensitive, result);
+			return result;
+		});
+
+	state.redirect(mod, "RtlOemStringToUnicodeString",
+		[st](vcpu& cpu, emu_object<_UNICODE_STRING> destination, emu_object<_STRING> source,
+			const std::uint8_t allocate_destination) -> NTSTATUS
+		{
+			if (!destination || !source)
+				return STATUS_INVALID_PARAMETER;
+
+			auto& space = *cpu.curr_addr_space();
+			const auto src = source.read();
+			std::string narrow;
+
+			if (src.Length && guest_va(src.Buffer))
+			{
+				narrow.resize(src.Length);
+				space.read_mem(guest_va(src.Buffer), narrow.data(), src.Length);
+			}
+
+			const auto wide = widen_string(narrow);
+			const auto length = wide.size() * sizeof(char16_t);
+			const auto needed = length + sizeof(char16_t);
+
+			if (needed > max_counted_string_bytes)
+				return STATUS_INVALID_PARAMETER_2;
+
+			auto out = destination.read();
+
+			if (allocate_destination)
+			{
+				const auto buffer = st->pool.allocate(needed, string_pool_tag, true);
+
+				if (!buffer)
+					return STATUS_NO_MEMORY;
+
+				out.Buffer = guest_ptr<char16_t>(buffer);
+				out.MaximumLength = static_cast<unsigned short>(needed);
+			}
+			else if (needed > out.MaximumLength)
+			{
+				return STATUS_BUFFER_OVERFLOW;
+			}
+
+			out.Length = static_cast<unsigned short>(length);
+			destination.write(out);
+
+			const auto buffer = guest_va(out.Buffer);
+
+			if (buffer)
+			{
+				if (length)
+					space.write_mem(buffer, wide.data(), length);
+
+				space.write_mem<char16_t>(buffer + length, u'\0');
+			}
+
+			THREAD_LOG_INFO("RtlOemStringToUnicodeString('{}', allocate={}) -> 0x{:X}, {} bytes",
+				narrow, allocate_destination, buffer, out.Length);
+
+			return STATUS_SUCCESS;
+		});
+
 	const auto wide_cmp = [](const std::u16string& a, const std::u16string& b,
 		const std::size_t limit, const bool case_insensitive) -> std::int32_t
 	{

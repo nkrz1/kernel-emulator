@@ -638,7 +638,20 @@ void modules::register_ntoskrnl_reg_ops(win_kernel_state& state, proc_module& mo
 			const addr_t value_data, const std::uint32_t value_length) -> NTSTATUS
 		{
 			auto& space = *cpu.curr_addr_space();
-			const auto key_path = resolve_rtl_path(relative_to, guest::read_wstring(space, path));
+			std::string key_path;
+
+			if (relative_to & rtl_registry_handle)
+			{
+				const auto host = key_from_handle(*st, path);
+				if (!host)
+					return STATUS_INVALID_HANDLE;
+				key_path = host->path;
+			}
+			else
+			{
+				key_path = resolve_rtl_path(relative_to, guest::read_wstring(space, path));
+			}
+
 			const auto name = narrow_wstring(guest::read_wstring(space, value_name));
 
 			auto key = st->reg.create_key(key_path);
@@ -664,7 +677,23 @@ void modules::register_ntoskrnl_reg_ops(win_kernel_state& state, proc_module& mo
 			const addr_t value_name) -> NTSTATUS
 		{
 			auto& space = *cpu.curr_addr_space();
-			const auto key_path = resolve_rtl_path(relative_to, guest::read_wstring(space, path));
+			std::string key_path;
+
+			if (relative_to & rtl_registry_handle)
+			{
+				const auto host = key_from_handle(*st, path);
+				if (!host)
+				{
+					THREAD_LOG_WARN("RtlDeleteRegistryValue: 0x{:X} is not an open key", path);
+					return STATUS_INVALID_HANDLE;
+				}
+				key_path = host->path;
+			}
+			else
+			{
+				key_path = resolve_rtl_path(relative_to, guest::read_wstring(space, path));
+			}
+
 			const auto name = narrow_wstring(guest::read_wstring(space, value_name));
 
 			auto key = st->reg.open_key(key_path);
@@ -965,6 +994,24 @@ void modules::register_ntoskrnl_reg_ops(win_kernel_state& state, proc_module& mo
 		});
 
 	
+	state.redirect(mod, "CmRegisterCallback",
+		[](vcpu&, const addr_t function, const addr_t context,
+			emu_object<std::int64_t> cookie) -> NTSTATUS
+		{
+			if (!cookie)
+				return STATUS_INVALID_PARAMETER;
+
+			static std::int64_t next_cookie = 1;
+			const auto value = next_cookie++;
+
+			cookie.write(value);
+
+			THREAD_LOG_WARN("CmRegisterCallback(function=0x{:X}, context=0x{:X}) -> cookie={}: "
+				"nothing notifies a registry callback", function, context, value);
+
+			return STATUS_SUCCESS;
+		});
+
 	state.redirect(mod, "CmRegisterCallbackEx",
 		[](vcpu&, const addr_t function, emu_object<_UNICODE_STRING> altitude,
 			const addr_t driver, const addr_t context,

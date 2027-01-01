@@ -88,7 +88,7 @@ addr_t allocate(win_kernel_state& state, const std::string_view who, const std::
 	if (!flags_are_valid(flags, tag))
 	{
 		
-		THREAD_LOG_ERR("{}: invalid pool flags 0x{:X} for tag '{}'",
+		THREAD_LOG_WARN("{}: invalid pool flags 0x{:X} for tag '{}'",
 			who, flags, pool_tag_name(tag));
 
 		return 0;

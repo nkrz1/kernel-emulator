@@ -4,6 +4,7 @@
 #include "../../util/log.hpp"
 
 #include <string>
+#include <tuple>
 
 
 
@@ -85,6 +86,8 @@ void win::seed_registry(win_kernel_state& state)
 		"system/currentcontrolset/control/filesystem",
 		"system/currentcontrolset/control/wdf/kmdf/diagnostics",
 		"system/currentcontrolset/control/wdf/kmdf/kmdflibrary/versions",
+		"system/currentcontrolset/control/computername/computername",
+		"system/currentcontrolset/services/mslldp/parameters",
 		"system/currentcontrolset/control/minint",
 		"system/currentcontrolset/control/productoptions",
 		"system/currentcontrolset/control/storage",
@@ -100,8 +103,13 @@ void win::seed_registry(win_kernel_state& state)
 		"system/currentcontrolset/control/classpnp",
 		"system/currentcontrolset/control/arbiters",
 		"system/currentcontrolset/control/session manager/memory management",
+		"system/currentcontrolset/control/session manager/memory management/prefetchparameters",
 		"system/currentcontrolset/policies",
 		"system/setup",
+		"system/currentcontrolset/services/netbios/linkage",
+		"system/currentcontrolset/services/netbios/parameters",
+		"system/currentcontrolset/services/netbt/linkage",
+		"system/currentcontrolset/services/netbt/parameters",
 		"system/currentcontrolset/services/wdfldr/parameters",
 		"system/currentcontrolset/services/bfe",
 		"system/currentcontrolset/services/bfe/parameters",
@@ -139,6 +147,33 @@ void win::seed_registry(win_kernel_state& state)
 	})
 	{
 		static_cast<void>(reg.create_key(path));
+	}
+
+	reg.create_key("system/currentcontrolset/services/netbios/parameters")
+		->set_dword("MaxLana", 254);
+
+	reg.create_key("system/currentcontrolset/control/computername/computername")
+		->set_string("ComputerName", u"KERNEMUL");
+	reg.create_key("system/currentcontrolset/services/mslldp/parameters")
+		->set_string("ChassisId", u"KERNEMUL");
+
+	
+	for (const auto& [component, version, service] : {
+		std::tuple{"kmdflibrary", "1", u"Wdf01000"},
+		std::tuple{"ucx", "1", u"Ucx01000"},
+		std::tuple{"netadaptercx", "2", u"netadaptercx"},
+		std::tuple{"ucmcx", "1", u"UcmCx"},
+		std::tuple{"ucmucsicx", "1", u"UcmUcsiCx"},
+		std::tuple{"gpioclx", "1", u"msgpioclx"},
+		std::tuple{"spbcx", "1", u"SpbCx"},
+		std::tuple{"hidspicx", "1", u"HidSpiCx"},
+		std::tuple{"ufx", "1", u"ufx01000"},
+		std::tuple{"windowstrustedrt", "1", u"WindowsTrustedRT"},
+	})
+	{
+		const auto path = std::string(control_key) + "/wdf/kmdf/" + component +
+			"/versions/" + version + "/1";
+		reg.create_key(path)->set_string("Service", service);
 	}
 
 	LOG_INFO("registry: seeded boot state, build {}", state.nt_build_number);

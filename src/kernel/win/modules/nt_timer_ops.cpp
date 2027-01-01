@@ -129,6 +129,20 @@ void modules::register_ntoskrnl_timer_ops(win_kernel_state& state, proc_module& 
 				synchronization ? "SynchronizationTimer" : "NotificationTimer");
 		});
 
+	state.redirect(mod, "KeInitializeTimer2",
+		[init_timer](vcpu&, emu_object<_KTIMER> timer, const addr_t routine,
+			const addr_t context)
+		{
+			if (!timer)
+				return;
+
+			init_timer(timer, win::timer_notification_object);
+
+			THREAD_LOG_INFO("KeInitializeTimer2(0x{:X}, routine=0x{:X}, context=0x{:X}): "
+				"nothing here walks a timer list",
+				timer.address(), routine, context);
+		});
+
 	const auto set_timer = [](emu_object<_KTIMER> timer, const std::int64_t due_time,
 		const std::int32_t period, const emu_object<_KDPC>& dpc, const std::string_view who)
 	{
